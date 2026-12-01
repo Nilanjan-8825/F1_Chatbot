@@ -50,6 +50,7 @@ def _build_initial_state(question: str, session_id: str) -> Dict[str, Any]:
 
 
 def _synthesize_answer(question: str, raw_context: str) -> Tuple[str, Optional[VisualData]]:
+    t_synth = time.perf_counter()
     prompt = f"User Query: {question}\n\nContext:\n{raw_context}"
     try:
         llm_response = chat_service.llm.invoke(
@@ -66,8 +67,9 @@ def _synthesize_answer(question: str, raw_context: str) -> Tuple[str, Optional[V
             )
         else:
             final_text = str(raw_content)
+        logger.info("Synthesizer finished in %.2fs", time.perf_counter() - t_synth)
     except Exception as e:
-        logger.error("Synthesis LLM call failed: %s", e)
+        logger.error("Synthesis LLM call failed after %.2fs: %s", time.perf_counter() - t_synth, e)
         final_text = f"An error occurred while formatting the answer: {str(e)}\n\nRaw Context: {raw_context}"
 
     visual_data = None

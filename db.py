@@ -20,7 +20,10 @@ def get_connection(db_name=MYSQL_DATABASE):
         user=MYSQL_USER,
         password=MYSQL_PASSWORD,
         database=db_name,
-        cursorclass=pymysql.cursors.DictCursor
+        cursorclass=pymysql.cursors.DictCursor,
+        connect_timeout=2,
+        read_timeout=3,
+        write_timeout=3,
     )
 
 

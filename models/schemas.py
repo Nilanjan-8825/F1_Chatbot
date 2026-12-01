@@ -39,3 +39,4 @@ class SupervisorOutput(BaseModel):
     ]
     needs_clarification: bool = False
     clarification_question: Optional[str] = None
+    is_multi_step: bool = False

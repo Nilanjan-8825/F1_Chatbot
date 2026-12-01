@@ -1,18 +1,22 @@
+import ast
+import concurrent.futures
 import contextvars
+import io
 import logging
 import operator
 import os
+import re
 import time
 import uuid
-from typing import TypedDict, Annotated, List, Literal, Dict, Any, Optional, Callable
+from contextlib import redirect_stdout
+from typing import TypedDict, Annotated, List, Literal, Dict, Any, Optional, Callable, Tuple
 
-import requests
+import numpy as np
 import pandas as pd
+import requests
 from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import HumanMessage
-from langchain_experimental.agents.agent_toolkits.pandas.base import create_pandas_dataframe_agent
+from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import StateGraph, END
 
 from services.fastf1_service import FastF1Service
@@ -60,134 +64,119 @@ def emit_step(
         )
 
 
-class PandasStepCallbackHandler(BaseCallbackHandler):
-    """Streams live Python pandas tool execution steps from inside a worker agent."""
-
-    def __init__(self, worker_name: str):
-        super().__init__()
-        self.worker_name = worker_name
-        self._active_step_id: Optional[str] = None
-        self._step_counter = 0
-
-    def on_tool_start(self, serialized: Dict[str, Any], input_str: str, **kwargs: Any) -> None:
-        self._step_counter += 1
-        step_id = f"{self.worker_name}_tool_{uuid.uuid4().hex[:6]}"
-        self._active_step_id = step_id
-
-        # Extract a concise single-line preview of the pandas query if possible
-        preview = None
-        if isinstance(input_str, str) and input_str.strip():
-            cleaned = input_str.strip()
-            if cleaned.startswith("{") and "query" in cleaned:
-                preview = "Running pandas calculation"
-            else:
-                first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
-                preview = first_line[:90] + ("…" if len(first_line) > 90 else "")
-
-        emit_step(
-            step_id,
-            self.worker_name,
-            "running",
-            f"Executing pandas analysis (step {self._step_counter})...",
-            detail=preview,
+def _extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
         )
-
-    def on_tool_end(self, output: Any, **kwargs: Any) -> None:
-        if self._active_step_id:
-            emit_step(
-                self._active_step_id,
-                self.worker_name,
-                "done",
-                f"Completed pandas analysis (step {self._step_counter})",
-            )
-            self._active_step_id = None
+    return str(content)
 
 
+# Configure Gemini 3+ WITHOUT `temperature=0` (Gemini 3 docs & LangChain warn
+# temperature < 1.0 causes repetition/infinite loops) and with `thinking_level="low"`
+# so routing, pandas codegen, and synthesis complete in ~1-2s per call instead of
+# burning thousands of reasoning tokens & hitting RPM rate-limit backoff.
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.1-flash-lite",
     google_api_key=os.getenv("llm_key"),
-    temperature=0,
+    thinking_level="low",
+    max_retries=2,
+    timeout=35,
 )
 
 _season_results_cache: Dict[int, pd.DataFrame] = {}
 
 
+def _fetch_ergast_page(year: int, limit: int, offset: int) -> Dict[str, Any]:
+    url = f"https://api.jolpi.ca/ergast/f1/{year}/results.json"
+    resp = requests.get(url, params={"limit": limit, "offset": offset}, timeout=10)
+    resp.raise_for_status()
+    return resp.json().get("MRData", {})
+
+
 def get_season_results_df(year: int) -> pd.DataFrame:
     """
     Fetch all completed Grand Prix results for an entire F1 season via Jolpica/Ergast
-    (with pagination and in-memory caching).
+    using parallel page requests and in-memory caching.
     """
     year = int(year)
     if year in _season_results_cache:
         return _season_results_cache[year]
 
+    t0 = time.perf_counter()
     logger.info("Fetching full season race results for %s from Jolpica API", year)
-    rows: List[Dict[str, Any]] = []
-    seen = set()
+    limit = 100
+    all_races: List[Dict[str, Any]] = []
 
     try:
-        offset = 0
-        limit = 100
-        while True:
-            url = f"https://api.jolpi.ca/ergast/f1/{year}/results.json"
-            resp = requests.get(url, params={"limit": limit, "offset": offset}, timeout=12)
-            resp.raise_for_status()
-            mr_data = resp.json().get("MRData", {})
-            total = int(mr_data.get("total", 0))
-            races = mr_data.get("RaceTable", {}).get("Races", [])
+        first_mr = _fetch_ergast_page(year, limit, 0)
+        total = int(first_mr.get("total", 0))
+        all_races.extend(first_mr.get("RaceTable", {}).get("Races", []))
 
-            if not races:
-                break
-
-            for race in races:
-                round_num = int(race.get("round", 0))
-                race_name = race.get("raceName", "")
-                race_date = race.get("date", "")
-                country = race.get("Circuit", {}).get("Location", {}).get("country", "")
-
-                for res in race.get("Results", []):
-                    drv_info = res.get("Driver", {})
-                    drv_code = drv_info.get("code") or drv_info.get("familyName", "")[:3].upper()
-                    dedup_key = (round_num, drv_code)
-                    if dedup_key in seen:
-                        continue
-                    seen.add(dedup_key)
-
-                    full_name = f"{drv_info.get('givenName', '')} {drv_info.get('familyName', '')}".strip()
-                    pos_str = str(res.get("position", ""))
-                    pos_num = int(pos_str) if pos_str.isdigit() else None
-                    grid_str = str(res.get("grid", ""))
-                    grid_num = int(grid_str) if grid_str.isdigit() else None
-
-                    rows.append({
-                        "Round": round_num,
-                        "RaceName": race_name,
-                        "Country": country,
-                        "Date": race_date,
-                        "Driver": drv_code,
-                        "FullName": full_name,
-                        "Team": res.get("Constructor", {}).get("name", ""),
-                        "GridPosition": grid_num,
-                        "Position": pos_num,
-                        "ClassifiedPosition": res.get("positionText", ""),
-                        "IsPodium": bool(pos_num is not None and pos_num <= 3),
-                        "IsWin": bool(pos_num == 1),
-                        "Points": float(res.get("points", 0.0)),
-                        "Laps": int(res.get("laps", 0)) if str(res.get("laps", "")).isdigit() else 0,
-                        "Status": res.get("status", ""),
-                    })
-
-            offset += limit
-            if offset >= total:
-                break
+        if total > limit:
+            offsets = list(range(limit, total, limit))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(offsets))) as pool:
+                futures = [pool.submit(_fetch_ergast_page, year, limit, off) for off in offsets]
+                for fut in futures:
+                    mr = fut.result()
+                    all_races.extend(mr.get("RaceTable", {}).get("Races", []))
     except Exception as e:
         logger.warning("Jolpica season results fetch failed for %s: %s", year, e)
+
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    for race in all_races:
+        round_num = int(race.get("round", 0))
+        race_name = race.get("raceName", "")
+        race_date = race.get("date", "")
+        country = race.get("Circuit", {}).get("Location", {}).get("country", "")
+
+        for res in race.get("Results", []):
+            drv_info = res.get("Driver", {})
+            drv_code = drv_info.get("code") or drv_info.get("familyName", "")[:3].upper()
+            dedup_key = (round_num, drv_code)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            full_name = f"{drv_info.get('givenName', '')} {drv_info.get('familyName', '')}".strip()
+            pos_str = str(res.get("position", ""))
+            pos_num = int(pos_str) if pos_str.isdigit() else None
+            grid_str = str(res.get("grid", ""))
+            grid_num = int(grid_str) if grid_str.isdigit() else None
+
+            rows.append({
+                "Round": round_num,
+                "RaceName": race_name,
+                "Country": country,
+                "Date": race_date,
+                "Driver": drv_code,
+                "FullName": full_name,
+                "Team": res.get("Constructor", {}).get("name", ""),
+                "GridPosition": grid_num,
+                "Position": pos_num,
+                "ClassifiedPosition": res.get("positionText", ""),
+                "IsPodium": bool(pos_num is not None and pos_num <= 3),
+                "IsWin": bool(pos_num == 1),
+                "Points": float(res.get("points", 0.0)),
+                "Laps": int(res.get("laps", 0)) if str(res.get("laps", "")).isdigit() else 0,
+                "Status": res.get("status", ""),
+            })
 
     df = pd.DataFrame(rows)
     if not df.empty:
         df.sort_values(by=["Round", "Position"], inplace=True, ignore_index=True)
         _season_results_cache[year] = df
-        logger.info("Loaded %d driver-race result rows across %d rounds for %s", len(df), df["Round"].nunique(), year)
+        logger.info(
+            "Loaded %d result rows across %d rounds for %s in %.2fs",
+            len(df),
+            df["Round"].nunique(),
+            year,
+            time.perf_counter() - t0,
+        )
 
     return df
 
@@ -199,95 +188,91 @@ class F1AgentState(TypedDict, total=False):
     session_type: str
     context: Annotated[List[str], operator.add]
     next_node: str
+    is_multi_step: bool
+    worker_steps: int
     needs_clarification: bool
     clarification_question: Optional[str]
 
 
-def create_specialized_f1_agent(agent_type: str, year: int, event: str, session_str: str):
-    """
-    Dynamically fetches data from FastF1 / Ergast APIs and wraps it into a customized Pandas Dataframe Agent.
-    """
+def _load_worker_dataframe(agent_type: str, year: int, event: str, session_str: str) -> Tuple[pd.DataFrame, str]:
+    """Load the compact target DataFrame and domain instructions for a worker."""
     if agent_type == "schedule":
-        df = pd.DataFrame(FastF1Service.get_schedule(year))
-        specialized_instructions = (
-            "You are looking at the season schedule. Look at the 'EventFormat' column "
-            "to find Sprint weekends (formats like 'sprint' or 'sprint_qualifying'). "
-            "Use 'OfficialEventName' or 'Location' to filter circuits."
+        raw_df = pd.DataFrame(FastF1Service.get_schedule(year))
+        keep = [
+            c for c in (
+                "RoundNumber", "Country", "Location", "EventName",
+                "OfficialEventName", "EventDate", "EventFormat",
+            ) if c in raw_df.columns
+        ]
+        df = raw_df[keep].copy() if keep else raw_df
+        instructions = (
+            "Season schedule DataFrame. Use 'EventFormat' to identify Sprint weekends "
+            "('sprint' / 'sprint_qualifying') and 'RoundNumber' > 0 to exclude pre-season testing."
         )
 
     elif agent_type == "season_results":
         df = get_season_results_df(year)
         if df.empty:
             raise ValueError(f"No completed race results available yet for the {year} F1 season.")
-        specialized_instructions = (
-            f"You are analyzing ALL completed Grand Prix race results across the entire {year} season.\n"
-            "Each row is one driver's result in one race round.\n"
-            "Key columns:\n"
-            "- 'Round': Sequential championship round number (1, 2, 3, ...).\n"
-            "- 'RaceName', 'Country', 'Date': Grand Prix details.\n"
-            "- 'Driver' (3-letter code) and 'FullName': Driver identifiers.\n"
-            "- 'Team': Constructor name.\n"
-            "- 'Position': Numeric finishing position (1 = Winner, <= 3 = Podium).\n"
-            "- 'IsPodium': Boolean True if Position is 1, 2, or 3.\n"
-            "- 'IsWin': Boolean True if Position is 1.\n"
-            "- 'Points': Championship points scored in that Grand Prix.\n"
-            "- 'Status': Finishing or DNF reason.\n"
-            "STREAK CALCULATION RULE: To find consecutive streaks (e.g. longest podium streak or win streak), "
-            "get `all_rounds = sorted(df['Round'].unique())`. For each driver, iterate across `all_rounds` in order: "
-            "if the driver achieved the condition (e.g. `IsPodium == True`) in that round, increment current streak "
-            "and track max streak (along with start/end races); if not (including missed rounds), reset current streak to 0."
+        instructions = (
+            f"All completed Grand Prix race results across the {year} season (one row per driver per Round).\n"
+            "- 'Round': sequential championship round integer.\n"
+            "- 'Position': finishing position integer (1 = win, <= 3 = podium).\n"
+            "- 'IsPodium': True if Position in (1, 2, 3); 'IsWin': True if Position == 1.\n"
+            "STREAK RULE: Sort `all_rounds = sorted(df['Round'].unique())`. For each driver, iterate over "
+            "`all_rounds` in order: increment current streak when the condition holds in that round, otherwise "
+            "reset current streak to 0 (including missed rounds). Track max_streak, start race, and end race."
         )
 
     elif agent_type == "results":
         session = FastF1Service.get_session(year, event, session_str)
-        df = pd.DataFrame(session.results)
-        specialized_instructions = (
-            "You are analyzing race/session results for a single event. Useful columns include:\n"
-            "- 'Position': Final finishing position.\n"
-            "- 'GridPosition': Starting position.\n"
-            "- 'Points': Points scored.\n"
-            "- 'Status': Indicates finishes, accidents, mechanical DNFs, or laps down.\n"
-            "- 'Time': Total gap or finishing time."
+        raw_df = pd.DataFrame(session.results)
+        keep = [
+            c for c in (
+                "DriverNumber", "Abbreviation", "FullName", "TeamName",
+                "Position", "ClassifiedPosition", "GridPosition", "Time", "Status", "Points",
+                "Q1", "Q2", "Q3",
+            ) if c in raw_df.columns
+        ]
+        df = raw_df[keep].copy() if keep else raw_df
+        instructions = (
+            "Single-session classification results. 'Abbreviation' is the 3-letter driver code, "
+            "'Position' is final rank, 'GridPosition' is starting grid spot, 'Status' shows finish/DNF."
         )
 
     elif agent_type == "laps":
         session = FastF1Service.get_session(year, event, session_str)
-        df = pd.DataFrame(session.laps)
-        specialized_instructions = (
-            "You are analyzing lap-by-lap timing. Crucial rules:\n"
-            "- 'LapTime', 'Sector1Time', 'Sector2Time', 'Sector3Time' are timedelta objects. "
-            "To find the fastest time, use .min(). To sort times, convert or use pandas timedelta methods.\n"
-            "- 'Compound' indicates tire choices ('SOFT', 'MEDIUM', 'HARD', 'INTERMEDIATE', 'WET').\n"
-            "- 'Stint' tracks tire stints sequentially.\n"
-            "- Use 'Driver' (e.g., 'VER', 'HAM') to filter down to specific drivers."
+        raw_df = pd.DataFrame(session.laps)
+        keep = [
+            c for c in (
+                "Driver", "LapNumber", "LapTime", "Sector1Time", "Sector2Time", "Sector3Time",
+                "Compound", "TyreLife", "Stint", "Position", "IsPersonalBest", "SpeedI1", "SpeedI2", "SpeedFL", "SpeedST",
+            ) if c in raw_df.columns
+        ]
+        df = raw_df[keep].copy() if keep else raw_df
+        instructions = (
+            "Lap-by-lap timing DataFrame. 'LapTime', 'Sector1Time', 'Sector2Time', 'Sector3Time' are pandas "
+            "Timedelta series (use `.dt.total_seconds()` or `.min()`)."
         )
 
     elif agent_type == "telemetry":
         session = FastF1Service.get_session(year, event, session_str, with_telemetry=True)
-        df = session.laps.pick_fastest().get_telemetry()
-        specialized_instructions = (
-            "You are handling high-frequency car telemetry (Speed, RPM, Throttle, Brake, Gear, DRS).\n"
-            "- 'Speed' is in km/h.\n"
-            "- 'Throttle' is 0-100.\n"
-            "- 'Brake' is a boolean (True/False).\n"
-            "- 'Distance' measures progression down the track matrix. Use it as your X-axis reference."
+        fastest = session.laps.pick_fastest()
+        if fastest is None:
+            fastest = session.laps.pick_fastest(only_by_time=True)
+        df = pd.DataFrame(fastest.get_telemetry())
+        keep = [c for c in ("Distance", "Speed", "RPM", "nGear", "Throttle", "Brake", "DRS", "Time") if c in df.columns]
+        df = df[keep].copy() if keep else df
+        instructions = (
+            "High-frequency telemetry for the session's fastest lap ('Speed' km/h, 'Throttle' 0-100, "
+            "'Brake' bool, 'nGear', 'DRS', 'Distance' meters)."
         )
 
     elif agent_type == "weather":
         session = FastF1Service.get_session(year, event, session_str, with_weather=True)
         df = pd.DataFrame(session.weather_data)
-        specialized_instructions = (
-            "You are analyzing weather conditions during an F1 session. Available columns include:\n"
-            "- 'Time': Timestamp relative to session start.\n"
-            "- 'AirTemp': Air temperature in Celsius.\n"
-            "- 'TrackTemp': Track surface temperature in Celsius.\n"
-            "- 'Humidity': Relative humidity percentage.\n"
-            "- 'WindSpeed': Wind speed in m/s.\n"
-            "- 'WindDirection': Wind direction in degrees.\n"
-            "- 'Rainfall': Boolean indicating if it was raining.\n"
-            "- 'Pressure': Atmospheric pressure in mbar.\n"
-            "Use this data to describe weather patterns, identify rain periods, "
-            "and correlate conditions with session events."
+        instructions = (
+            "Session weather DataFrame ('Time', 'AirTemp', 'TrackTemp', 'Humidity', 'WindSpeed', 'Rainfall')."
         )
 
     elif agent_type == "strategy":
@@ -295,61 +280,157 @@ def create_specialized_f1_agent(agent_type: str, year: int, event: str, session_
         strategy_cols = [
             "Driver", "LapNumber", "LapTime", "Stint", "Compound",
             "TyreLife", "PitInTime", "PitOutTime", "Position",
-            "Sector1Time", "Sector2Time", "Sector3Time",
         ]
         available_cols = [c for c in strategy_cols if c in session.laps.columns]
         df = pd.DataFrame(session.laps[available_cols])
-        specialized_instructions = (
-            "You are analyzing race strategy and tire management. Key columns:\n"
-            "- 'Stint': Sequential stint number (increments after each pit stop).\n"
-            "- 'Compound': Tire compound ('SOFT', 'MEDIUM', 'HARD', 'INTERMEDIATE', 'WET').\n"
-            "- 'TyreLife': Number of laps on the current set of tires.\n"
-            "- 'PitInTime': Time the car entered pit lane (NaT if no pit stop on this lap).\n"
-            "- 'PitOutTime': Time the car exited pit lane.\n"
-            "- 'LapTime': Total lap time (timedelta). Use .total_seconds() for numerical comparisons.\n"
-            "To find pit stops, look for rows where PitInTime is not NaT.\n"
-            "To analyze tire degradation, compare LapTime vs TyreLife grouped by Compound and Stint.\n"
-            "To compare strategies between drivers, group by Driver and Stint."
+        instructions = (
+            "Tire strategy & pit stops DataFrame. Pit in-laps have `PitInTime.notna()`. "
+            "'LapTime' is Timedelta (use `.dt.total_seconds()`)."
         )
 
     else:
         raise ValueError(f"Unknown agent type: {agent_type}")
 
-    dataframe_agent_system_prompt = f"""
-You are a senior F1 Data Analyst working with a specialized pandas dataframe (`df`) containing {agent_type.upper()} data.
+    return df, instructions
 
----
-SPECIALIZED AGENT KNOWLEDGE:
-{specialized_instructions}
----
 
-Columns available in this specific Dataframe:
-{list(df.columns)}
+def _extract_python_code(raw_text: str) -> str:
+    match = re.search(r"```(?:python)?\s*(.*?)\s*```", raw_text, re.DOTALL | re.IGNORECASE)
+    code = match.group(1) if match else raw_text
+    return code.strip()
 
-Sample reference rows:
-{df.head(2).to_string()}
 
-Your job is to answer the user's specific question by writing and executing Python pandas code.
+def _execute_python_on_df(code: str, df: pd.DataFrame) -> Tuple[bool, str]:
+    """
+    Execute generated pandas code using a SINGLE shared globals/locals namespace
+    so comprehensions, lambdas, and helper functions all resolve `df`, `pd`, `np`,
+    and local variables without NameError!
+    """
+    shared_ns: Dict[str, Any] = {
+        "__builtins__": __builtins__,
+        "df": df.copy(deep=False),
+        "pd": pd,
+        "np": np,
+    }
+    stdout_buf = io.StringIO()
 
-IMPORTANT CODE RULES:
-1. NEVER rely on your pre-trained knowledge. If the data is not in the dataframe, do not make it up.
-2. PARTIAL ANSWERS ARE REQUIRED: If the user asks a multi-part question and your dataframe only contains data for ONE part (e.g., you have results data but no tire data), answer the part you CAN solve using python and explicitly state "I do not have the data for the rest" so the supervisor knows to route to another worker.
-3. You MUST use the python_repl_ast tool to execute code.
-4. NEVER explain code before executing it.
-5. Store the final numerical/text result in variable `result`.
-6. The last line of code must be exactly `result`.
+    try:
+        tree = ast.parse(code)
+        if not tree.body:
+            return False, "Empty code snippet."
+
+        with redirect_stdout(stdout_buf):
+            if isinstance(tree.body[-1], ast.Expr):
+                if len(tree.body) > 1:
+                    prefix_mod = ast.Module(body=tree.body[:-1], type_ignores=[])
+                    exec(compile(prefix_mod, "<pandas_agent>", "exec"), shared_ns, shared_ns)
+                last_expr = ast.Expression(body=tree.body[-1].value)
+                last_val = eval(compile(last_expr, "<pandas_agent>", "eval"), shared_ns, shared_ns)
+            else:
+                exec(compile(tree, "<pandas_agent>", "exec"), shared_ns, shared_ns)
+                last_val = shared_ns.get("result")
+
+        val = shared_ns.get("result", last_val)
+        printed = stdout_buf.getvalue().strip()
+
+        if isinstance(val, pd.DataFrame):
+            out_str = val.head(30).to_string(index=False)
+        elif isinstance(val, pd.Series):
+            out_str = val.head(30).to_string()
+        elif val is not None:
+            out_str = str(val)
+        else:
+            out_str = printed
+
+        if printed and out_str != printed:
+            out_str = f"{printed}\n{out_str}".strip()
+
+        if not out_str:
+            return False, "Code ran without error but produced no output. Assign the final answer to `result`."
+        return True, out_str[:5000]
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def _run_pandas_analyst(
+    df: pd.DataFrame,
+    instructions: str,
+    question: str,
+    friendly_name: str,
+) -> str:
+    """
+    Single-shot (with up to 2 self-correction retries) pandas code generator + executor.
+    Replaces 15-iteration create_pandas_dataframe_agent to avoid comprehension NameErrors
+    and multi-minute rate-limit loops.
+    """
+    dtypes_summary = ", ".join(f"{col} ({dtype})" for col, dtype in df.dtypes.items())
+    sample_rows = df.head(2).to_string(index=False)
+
+    system_msg = f"""You are an expert F1 Python/Pandas analyst.
+Write concise Python code using the preloaded DataFrame `df` (plus `pd` and `np`) to answer the user's question.
+
+Dataset notes:
+{instructions}
+
+Columns & dtypes:
+{dtypes_summary}
+
+First 2 rows:
+{sample_rows}
+
+Rules:
+1. Output ONLY a single ```python ... ``` code block — no explanation text.
+2. Assign the final answer (dict, list of dicts, DataFrame, or summary string with exact numbers/names) to a variable named `result`.
+3. Never fabricate facts outside `df`.
 """
+    messages: List[Any] = [
+        SystemMessage(content=system_msg),
+        HumanMessage(content=f"Question: {question}"),
+    ]
 
-    agent = create_pandas_dataframe_agent(
-        llm,
-        df,
-        verbose=False,
-        allow_dangerous_code=True,
-        agent_type="tool-calling",
-        handle_parsing_errors=True,
-        prefix=dataframe_agent_system_prompt,
-    )
-    return agent, df
+    last_err = ""
+    for attempt in range(1, 4):
+        step_id = f"py_{uuid.uuid4().hex[:6]}"
+        emit_step(
+            step_id,
+            friendly_name,
+            "running",
+            "Generating & running pandas query..." if attempt == 1 else f"Refining pandas query (attempt {attempt})...",
+        )
+        t_llm = time.perf_counter()
+        ai_msg = llm.invoke(messages)
+        code = _extract_python_code(_extract_text(ai_msg.content))
+
+        first_line = next((ln.strip() for ln in code.splitlines() if ln.strip()), "")
+        ok, output = _execute_python_on_df(code, df)
+        logger.info(
+            "%s attempt %d (llm=%.2fs, ok=%s)",
+            friendly_name,
+            attempt,
+            time.perf_counter() - t_llm,
+            ok,
+        )
+
+        if ok:
+            emit_step(
+                step_id,
+                friendly_name,
+                "done",
+                "Computed answer from F1 dataset",
+                detail=first_line[:90] if first_line else None,
+            )
+            return output
+
+        last_err = output
+        emit_step(step_id, friendly_name, "error", f"Retrying after {output.splitlines()[0][:70]}")
+        messages.append(ai_msg)
+        messages.append(
+            HumanMessage(
+                content=f"Execution failed with `{output}`. Fix the Python code and assign the final output to `result`."
+            )
+        )
+
+    return f"Analysis could not complete cleanly: {last_err}"
 
 
 def supervisor_node(state: F1AgentState):
@@ -362,48 +443,45 @@ def supervisor_node(state: F1AgentState):
         sup_step_id,
         "Supervisor Orchestrator",
         "running",
-        "Reviewing gathered data..." if has_prior_context else "Analyzing query & selecting specialized F1 agent...",
+        "Checking if additional F1 data is needed..." if has_prior_context else "Routing question to specialized F1 agent...",
     )
 
-    supervisor_prompt = """
-You are the F1 Data Orchestrator, an intelligent supervisor agent tasked with answering complex Formula 1 questions.
-Your job is to break down the user's request, identify the required data types, route execution to the appropriate worker nodes, analyze the data added to the shared state, and finish when all required information is gathered.
+    supervisor_prompt = """You are the F1 Data Orchestrator routing Formula 1 questions to specialized data workers.
 
 Available Workers:
-1. 'ScheduleWorker': For season calendar formats, race counts, and race venues/dates. (Requires only `year`.)
-2. 'SeasonResultsWorker': For FULL-SEASON results, statistics, streaks (podium streaks, win streaks, points streaks), total wins/podiums/DNFs across a year, championship standings, or comparing drivers across all races of a season. (Requires only `year` — does NOT need `event`!)
-3. 'ResultsWorker': For finishing positions, points, grids, and statuses (DNFs) of ONE specific Grand Prix.
-4. 'LapsWorker': For lap times, sector times, tire compounds, and stint timelines of ONE specific Grand Prix.
-5. 'TelemetryWorker': For speed traps, throttle profiles, braking points, and gears of ONE specific Grand Prix.
-6. 'WeatherWorker': For weather conditions during a specific session — temperature, humidity, wind, rainfall, and track temperature.
-7. 'StrategyWorker': For tire strategy, pit stops, stint analysis, compound choices, undercuts/overcuts, and tire degradation of ONE specific Grand Prix.
+1. 'ScheduleWorker': Season calendar formats, race counts, and race venues/dates. (Needs only `year`.)
+2. 'SeasonResultsWorker': FULL-SEASON results, streaks (podium streaks, win streaks, points streaks), total wins/podiums/DNFs across a year, championship standings, or comparing drivers across all races of a season. (Needs only `year` — does NOT need `event`!)
+3. 'ResultsWorker': Finishing positions, points, grids, and statuses (DNFs) of ONE specific Grand Prix.
+4. 'LapsWorker': Lap times, sector times, speed traps, tire compounds, and stints of ONE specific Grand Prix.
+5. 'TelemetryWorker': High-frequency car telemetry (throttle/brake/RPM/DRS trace) of ONE specific Grand Prix.
+6. 'WeatherWorker': Weather conditions during a specific session (temperature, humidity, wind, rain).
+7. 'StrategyWorker': Tire strategy, pit stops, stint lengths, undercuts/overcuts, and degradation of ONE specific Grand Prix.
 
-BEFORE routing to any worker, check if the query has enough info. Set needs_clarification=True, next_node='FINISH', and provide a clarification_question ONLY IF:
-1. **Year is missing**: The user does not specify a year (e.g., "Who won Monaco GP?"). Ask which year.
-2. **Event is missing for a SINGLE-SESSION question**: The user asks about a single race's laps/telemetry/weather/strategy/winner (e.g., "What was the fastest lap?") without naming a Grand Prix. (Do NOT ask for an event if the question is about the whole season, streaks, standings, or schedule!)
-3. **Country is ambiguous**: The user mentions a country that hosts multiple GPs without specifying which one:
-   - USA/United States → Miami GP, United States GP (Austin/COTA), Las Vegas GP
-   - Italy → Italian GP (Monza), Emilia Romagna GP (Imola)
+Clarification Rules (set `needs_clarification=True, next_node='FINISH'` ONLY IF):
+1. `year` is missing and not inferable from context.
+2. Question is about a SINGLE race/session (laps/telemetry/weather/strategy/single-race winner) and `event` is missing. (NEVER ask for `event` on full-season streak/standings/schedule questions!)
+3. Ambiguous multi-GP country ("US race" -> Miami / Austin / Las Vegas; "Italy race" -> Monza / Imola).
 
-Do NOT ask for clarification if:
-- The query is about the full season (streaks, total wins/podiums, season standings, or season schedule) and `year` is known — route to `SeasonResultsWorker` or `ScheduleWorker`.
-- The user explicitly names both year and a specific event.
-- `Current State Context` already contains the answer from a worker — in that case set `next_node='FINISH'` and `needs_clarification=False`!
+Multi-Step Rule:
+- Set `is_multi_step=False` if ONE worker can answer the question (true for >90% of queries).
+- Set `is_multi_step=True` ONLY if the question explicitly combines two distinct domains (e.g., "Who won AND was it raining?").
+- If `Current State Context` already has the data needed to answer `User Query`, set `next_node='FINISH'`.
 
 User Query: {user_query}
 Current State Context: {context}
 """
+    t0 = time.perf_counter()
     structured_llm = llm.with_structured_output(SupervisorOutput)
-
     formatted_prompt = supervisor_prompt.format(
         user_query=state.get("user_query", ""),
         context="\n".join(state.get("context", [])),
     )
 
     response = structured_llm.invoke([HumanMessage(content=formatted_prompt)])
+    sup_elapsed = time.perf_counter() - t0
 
     if response.needs_clarification:
-        logger.info("Supervisor requested clarification: %s", response.clarification_question)
+        logger.info("Supervisor -> clarification (%.2fs): %s", sup_elapsed, response.clarification_question)
         emit_step(sup_step_id, "Supervisor Orchestrator", "done", "Clarification needed from user")
         return {
             "next_node": "FINISH",
@@ -416,7 +494,7 @@ Current State Context: {context}
     resolved_session = response.session_type or state.get("session_type") or "R"
 
     if response.next_node == "FINISH":
-        logger.info("Supervisor -> FINISH")
+        logger.info("Supervisor -> FINISH (%.2fs)", sup_elapsed)
         emit_step(sup_step_id, "Supervisor Orchestrator", "done", "All required F1 data gathered")
     else:
         friendly = WORKER_FRIENDLY_NAMES.get(response.next_node, response.next_node)
@@ -425,7 +503,13 @@ Current State Context: {context}
             if response.next_node in ("ScheduleWorker", "SeasonResultsWorker")
             else f"{resolved_year} {resolved_event} ({resolved_session})"
         )
-        logger.info("Supervisor -> %s [%s]", response.next_node, scope_txt)
+        logger.info(
+            "Supervisor -> %s [%s] (multi_step=%s, %.2fs)",
+            response.next_node,
+            scope_txt,
+            response.is_multi_step,
+            sup_elapsed,
+        )
         emit_step(sup_step_id, "Supervisor Orchestrator", "done", f"Routed to {friendly} • {scope_txt}")
 
     return {
@@ -433,6 +517,7 @@ Current State Context: {context}
         "event": resolved_event,
         "session_type": resolved_session,
         "next_node": response.next_node,
+        "is_multi_step": bool(response.is_multi_step),
         "needs_clarification": False,
         "clarification_question": None,
     }
@@ -467,29 +552,46 @@ def supervisor_router(
     return next_step
 
 
-def _run_worker(agent_type: str, node_key: str, label: str, state: F1AgentState) -> Dict[str, List[str]]:
+def post_worker_router(state: F1AgentState) -> Literal["Supervisor", "__end__"]:
+    """
+    Skip the redundant second Supervisor LLM round-trip on single-intent questions,
+    and cap multi-step queries at 2 worker calls maximum.
+    """
+    if not state.get("is_multi_step", False):
+        return END
+    if state.get("worker_steps", 0) >= 2:
+        return END
+    return "Supervisor"
+
+
+def _run_worker(agent_type: str, node_key: str, label: str, state: F1AgentState) -> Dict[str, Any]:
     friendly = WORKER_FRIENDLY_NAMES.get(node_key, node_key)
     load_step_id = f"{node_key}_load_{uuid.uuid4().hex[:6]}"
     year = state.get("year", 2024)
     event = state.get("event", "Bahrain")
     session_str = state.get("session_type", "R")
+    prev_steps = int(state.get("worker_steps", 0))
 
     t0 = time.perf_counter()
-    emit_step(load_step_id, friendly, "running", f"Loading {label.lower()} dataset...")
+    emit_step(load_step_id, friendly, "running", f"Loading {label.lower()}...")
 
     try:
-        agent, df = create_specialized_f1_agent(agent_type, year, event, session_str)
+        df, instructions = _load_worker_dataframe(agent_type, year, event, session_str)
         emit_step(load_step_id, friendly, "done", f"Loaded {label.lower()} ({len(df)} rows)")
 
-        cb = PandasStepCallbackHandler(friendly)
-        res = agent.invoke({"input": state["user_query"]}, config={"callbacks": [cb]})
-        elapsed = time.perf_counter() - t0
-        logger.info("Worker [%s] finished in %.2fs", node_key, elapsed)
-        return {"context": [f"[{label}]: {res['output']}"]}
+        output = _run_pandas_analyst(df, instructions, state["user_query"], friendly)
+        logger.info("Worker [%s] finished in %.2fs", node_key, time.perf_counter() - t0)
+        return {
+            "context": [f"[{label}]: {output}"],
+            "worker_steps": prev_steps + 1,
+        }
     except Exception as e:
-        logger.warning("Worker [%s] failed: %s", node_key, e)
+        logger.warning("Worker [%s] failed after %.2fs: %s", node_key, time.perf_counter() - t0, e)
         emit_step(load_step_id, friendly, "error", f"Could not load {label.lower()}: {e}")
-        return {"context": [f"[{label}]: Could not retrieve data ({e})."]}
+        return {
+            "context": [f"[{label}]: Could not retrieve data ({e})."],
+            "worker_steps": prev_steps + 1,
+        }
 
 
 def schedule_worker_node(state: F1AgentState):
@@ -548,12 +650,14 @@ workflow.add_conditional_edges(
     },
 )
 
-workflow.add_edge("ScheduleWorker", "Supervisor")
-workflow.add_edge("SeasonResultsWorker", "Supervisor")
-workflow.add_edge("ResultsWorker", "Supervisor")
-workflow.add_edge("LapsWorker", "Supervisor")
-workflow.add_edge("TelemetryWorker", "Supervisor")
-workflow.add_edge("WeatherWorker", "Supervisor")
-workflow.add_edge("StrategyWorker", "Supervisor")
+for _worker_name in VALID_WORKER_NODES:
+    workflow.add_conditional_edges(
+        _worker_name,
+        post_worker_router,
+        {
+            "Supervisor": "Supervisor",
+            END: END,
+        },
+    )
 
 f1_chatbot = workflow.compile()
