@@ -1,3 +1,4 @@
+import logging
 import pymysql
 import pymysql.cursors
 import json
@@ -5,6 +6,7 @@ import os
 from dotenv import load_dotenv
 
 load_dotenv()
+logger = logging.getLogger("f1.db")
 
 MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")
 MYSQL_USER = os.getenv("MYSQL_USER", "root")
@@ -50,7 +52,7 @@ def save_message(subquery_id, session_id, message_id, user, question, agent_ques
         conn.commit()
         conn.close()
     except Exception as e:
-        print(f"Failed to save message to MySQL: {e}")
+        logger.warning("Failed to save chat message to MySQL: %s", e)
 
 
 def get_history(session_id, limit=3):
@@ -71,7 +73,7 @@ def get_history(session_id, limit=3):
             rows = cursor.fetchall()
         conn.close()
     except Exception as e:
-        print(f"Failed to fetch history from MySQL: {e}")
+        logger.warning("Failed to fetch chat history from MySQL: %s", e)
         return []
 
     rows = list(reversed(rows))

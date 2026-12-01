@@ -54,7 +54,7 @@ An intelligent, multi-agent conversational AI and REST API for Formula 1 data an
 
 5. **Run the Application:**
    ```bash
-   uvicorn api:app --host 0.0.0.0 --port 8000
+   uvicorn main:app --host 0.0.0.0 --port 8000 --reload
    ```
 
 ## API Endpoints
@@ -79,11 +79,11 @@ An intelligent, multi-agent conversational AI and REST API for Formula 1 data an
 - `GET /api/tire-degradation?year={year}&event={event}&session={session}&drivers={drivers}` — Lap time vs tire age per stint for degradation curves.
 
 ### Race Replay
-- `GET /api/race-replay/sessions?year={year}` — Available sessions for replay.
-- `GET /api/race-replay/track?year={year}&event={event}&session={session}` — Circuit shape (X/Y coordinates), corners, and rotation angle.
-- `GET /api/race-replay/data?year={year}&event={event}&session={session}` — Full race replay dataset (all laps, all drivers, positions, timing, tires, events).
-- `GET /api/race-replay/positions?year={year}&event={event}&session={session}` — Per-driver, per-lap normalized track positions for dot animation.
-- `WS /api/race-replay/stream?session_key={key}` — WebSocket for future live streaming (currently returns stub).
+- `GET /api/race-replay/sessions?year={year}` — Available sessions for replay (excludes pre-season testing).
+- `GET /api/race-replay/track?year={year}&event={event}&session={session}` — Circuit shape (`track`, `track_points`, SVG `path`), corners, and circuit metadata.
+- `GET /api/race-replay/data?year={year}&event={event}&session={session}` — Full per-lap race replay dataset (all laps, drivers, positions, timing, tires, events).
+- `GET /api/race-replay/positions?year={year}&event={event}&session={session}` — Initial driver coordinates and timing tower state.
+- `WS /api/race-replay/stream?year={year}&event={event}&session={session}&speed={speed}` — Bidirectional live-replay WebSocket streaming time-synchronized `(x, y)` positions, live gaps, track status, and playback controls (`play`, `pause`, `speed`, `seek_lap`, `restart`).
 
 ## Architecture
 
@@ -94,30 +94,32 @@ The AI chatbot uses a **Supervisor Agent** pattern:
 4. The worker dynamically writes and executes pandas code against the FastF1 data to find the answer.
 5. The final insights are synthesized by an LLM and returned to the user, complete with data for frontend visualizations if applicable.
 
-<<<<<<< HEAD
 ### Race Replay Architecture
 
-The race replay backend (`race_replay.py`) pre-computes all data needed for animated replays:
-- **Track Shape**: Extracted from the fastest lap's GPS position data, rotated and normalized.
-- **Lap Data**: Per-driver, per-lap position, timing, tire compound, stint, pit events.
-- **Gap Computation**: Cumulative time gaps to the race leader.
-- **Race Events**: Safety car, VSC, red flags, penalties extracted from race control messages.
-- **Animation Positions**: Normalized distance progression (0.0→1.0) around the track for smooth dot animation.
-
-Data is cached in memory to avoid re-processing expensive FastF1 session loads.
+The race replay backend (`services/replay_service.py` and `api/routers/replay.py`) computes and caches time-synchronized replay timelines:
+- **Track Shape**: Extracted from GPS position data, uniformly resampled by arc length, rotated, centered, and Y-inverted for SVG rendering.
+- **Time-Synchronized Positions**: Vectorized `Session.pos_data` interpolation (`np.interp`) for real-time 2D `(x, y)` coordinates across all drivers.
+- **Live Timing & Status**: Real-time gaps to leader, tire compounds/age, pit-lane & DNF status, and FIA track status (`GREEN`, `YELLOW`, `SC`, `VSC`, `RED`).
+- **Interactive WebSocket Controls**: Supports `play`, `pause`, `speed`, `seek_lap`, `seek_progress`, and `restart` commands.
 
 ## Project Structure
 
 ```
 F1_project/
-├── api.py                  # FastAPI application with all REST endpoints
-├── chatbot_integration.py  # LangGraph multi-agent chatbot (Supervisor + 6 Workers)
-├── race_replay.py          # Race replay data processing module
-├── db.py                   # MySQL database layer for chat history
-├── requirements.txt        # Python dependencies
-├── .env                    # Environment variables (API keys, DB credentials)
-└── README.md               # This file
+├── main.py                     # FastAPI application entrypoint
+├── api/routers/
+│   ├── core.py                 # Schedule, standings, drivers, laps
+│   ├── telemetry.py            # Telemetry, qualifying, sector times, tire degradation
+│   ├── strategy.py             # Weather, pit stops, race control
+│   ├── replay.py               # Race replay REST + WebSocket streaming endpoints
+│   └── chat.py                 # Conversational AI chat endpoint
+├── services/
+│   ├── fastf1_service.py       # Thread-safe FastF1 session & schedule cache
+│   ├── replay_service.py       # Time-synchronized replay engine & track geometry
+│   └── chat_service.py         # LangGraph multi-agent chatbot (Supervisor + 6 Workers)
+├── models/schemas.py           # Pydantic request/response schemas
+├── db.py                       # MySQL database layer for chat history
+├── requirements.txt            # Python dependencies
+├── .env                        # Environment variables (API keys, DB credentials)
+└── README.md                   # This file
 ```
-=======
-Coming releases will add more feature and functionalities to the chatbot.
->>>>>>> 8d70e90742a38b7bd0921af0c2b3d687c6cf3b7a

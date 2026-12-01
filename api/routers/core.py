@@ -1,19 +1,41 @@
+import logging
 import requests
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 from services.fastf1_service import FastF1Service
 
+logger = logging.getLogger("f1.core")
 router = APIRouter()
+
 
 @router.get("/api/schedule")
 def get_schedule(year: int = 2024):
     try:
         schedule = FastF1Service.get_schedule(year)
-        df = schedule[['RoundNumber', 'Country', 'Location', 'OfficialEventName', 'EventDate', 'EventFormat']]
-        records = df.fillna("").to_dict(orient="records")
+        df = schedule[["RoundNumber", "Country", "Location", "OfficialEventName", "EventDate", "EventFormat"]].copy()
+
+        # Exclude Round 0 / Pre-Season Testing which has no Race or Qualifying sessions
+        df = df[pd.to_numeric(df["RoundNumber"], errors="coerce").fillna(0) > 0]
+        df = df[~df["EventFormat"].astype(str).str.lower().str.contains("testing", na=False)]
+
+        records = []
+        for _, row in df.iterrows():
+            evt_date = row.get("EventDate")
+            date_str = str(evt_date.date()) if pd.notna(evt_date) and hasattr(evt_date, "date") else (
+                str(evt_date) if pd.notna(evt_date) else ""
+            )
+            records.append({
+                "RoundNumber": int(row["RoundNumber"]) if pd.notna(row.get("RoundNumber")) else 0,
+                "Country": str(row.get("Country", "") or ""),
+                "Location": str(row.get("Location", "") or ""),
+                "OfficialEventName": str(row.get("OfficialEventName", "") or ""),
+                "EventDate": date_str,
+                "EventFormat": str(row.get("EventFormat", "") or ""),
+            })
         return records
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/api/standings")
 def get_standings(year: int = 2024):
@@ -22,52 +44,71 @@ def get_standings(year: int = 2024):
         response = requests.get(url, timeout=10)
         response.raise_for_status()
         data = response.json()
-        
+
         standings = data["MRData"]["StandingsTable"]["StandingsLists"][0]["DriverStandings"]
-        
+
         formatted_standings = []
         for s in standings:
             formatted_standings.append({
                 "position": int(s["position"]),
                 "driver": s["Driver"].get("code", s["Driver"]["familyName"][:3].upper()),
-                "points": float(s["points"])
+                "points": float(s["points"]),
             })
-            
+
         return formatted_standings
-        
+
     except Exception as e:
-        print(f"Error fetching live standings: {e}")
+        logger.warning("Standings fetch failed for %s, returning fallback: %s", year, e)
         return [
             {"position": 1, "driver": "VER", "points": 393},
             {"position": 2, "driver": "NOR", "points": 331},
             {"position": 3, "driver": "LEC", "points": 307},
             {"position": 4, "driver": "PIA", "points": 262},
-            {"position": 5, "driver": "SAI", "points": 244}
+            {"position": 5, "driver": "SAI", "points": 244},
         ]
 
+
 @router.get("/api/drivers")
-def get_drivers(year: int = 2024, event: str = "Monaco", session: str = "R"):
+def get_drivers(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     try:
         sess = FastF1Service.get_session(year, event, session)
         results = sess.results
         drivers = []
-        for _, row in results.iterrows():
-            drivers.append({
-                "abbreviation": row["Abbreviation"],
-                "full_name": row["FullName"]
-            })
+        seen = set()
+
+        if results is not None and not results.empty:
+            for _, row in results.iterrows():
+                abbr = str(row.get("Abbreviation", "") or "").strip()
+                if not abbr or abbr.lower() == "nan" or abbr in seen:
+                    continue
+                seen.add(abbr)
+                full_name = str(row.get("FullName", "") or abbr).strip()
+                drivers.append({
+                    "abbreviation": abbr,
+                    "full_name": full_name if full_name.lower() != "nan" else abbr,
+                })
+
+        if not drivers and sess.laps is not None and not sess.laps.empty:
+            for drv in sess.laps["Driver"].dropna().unique():
+                abbr = str(drv).strip()
+                if abbr and abbr not in seen:
+                    seen.add(abbr)
+                    drivers.append({"abbreviation": abbr, "full_name": abbr})
+
         return drivers
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @router.get("/api/laps")
-def get_laps(year: int = 2024, event: str = "Monaco", session: str = "R"):
+def get_laps(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     try:
         sess = FastF1Service.get_session(year, event, session)
-        total_laps = int(sess.laps['LapNumber'].max()) if not sess.laps.empty else 0
+        total_laps = int(sess.laps["LapNumber"].dropna().max()) if (sess.laps is not None and not sess.laps.empty) else 0
         return {"total_laps": total_laps}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/api/constructor-standings")
 def get_constructor_standings(year: int = 2024):

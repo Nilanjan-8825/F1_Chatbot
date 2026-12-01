@@ -1,98 +1,289 @@
 import asyncio
+import json
+import logging
+from typing import Optional, Dict, Any
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 from services import replay_service
 
+logger = logging.getLogger("f1.replay_ws")
 router = APIRouter()
 
+
+async def _ws_send_safe(websocket: WebSocket, payload: Dict[str, Any]) -> None:
+    """Serialize with strict NaN sanitization before sending over WebSocket."""
+    clean = replay_service.sanitize_for_json(payload)
+    text = json.dumps(clean, allow_nan=False, separators=(",", ":"))
+    await websocket.send_text(text)
+
+
 @router.get("/api/race-replay/sessions")
-def get_replay_sessions(year: int = None):
+def get_replay_sessions(year: Optional[int] = None):
     try:
-        sessions = replay_service.get_available_sessions(year)
-        return sessions
+        return replay_service.get_available_sessions(year)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/api/race-replay/track")
-def get_replay_track(year: int = 2024, event: str = "Monaco", session: str = "R"):
+def get_replay_track(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     try:
-        track = replay_service.get_track_shape(year, event, session)
-        return track
+        return replay_service.get_track_shape(year, event, session)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/api/race-replay/data")
-def get_replay_data(year: int = 2024, event: str = "Monaco", session: str = "R"):
+def get_replay_data(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     try:
-        data = replay_service.get_race_replay_data(year, event, session)
-        return data
+        return replay_service.get_race_replay_data(year, event, session)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/api/race-replay/positions")
-def get_replay_positions(year: int = 2024, event: str = "Monaco", session: str = "R"):
+def get_replay_positions(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     try:
-        positions = replay_service.get_track_positions_for_replay(year, event, session)
-        return positions
+        return replay_service.get_initial_replay_positions(year, event, session)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-from starlette.concurrency import run_in_threadpool
 
 @router.websocket("/api/race-replay/stream")
-async def replay_stream(websocket: WebSocket, year: int = 2024, event: str = "Bahrain", session: str = "R"):
+async def replay_stream(
+    websocket: WebSocket,
+    year: int = 2024,
+    event: str = "Bahrain",
+    session: str = "R",
+    session_type: Optional[str] = None,
+    speed: float = 5.0,
+    autoplay: bool = True,
+):
     await websocket.accept()
+    actual_session = (session_type or session or "R").strip().upper()
+    logger.info("Replay WS connected: %s %s [%s] (speed=%.1fx)", year, event, actual_session, speed)
+
     try:
-        # Load the data in a threadpool so it doesn't block the ASGI event loop
-        positions_data = await run_in_threadpool(
-            replay_service.get_track_positions_for_replay, year, event, session
+        loop = asyncio.get_running_loop()
+        progress_queue: asyncio.Queue = asyncio.Queue()
+
+        def on_progress(stage: str, msg: str) -> None:
+            loop.call_soon_threadsafe(
+                progress_queue.put_nowait,
+                {"type": "status", "status": "loading", "step": stage, "message": msg},
+            )
+
+        await _ws_send_safe(
+            websocket,
+            {
+                "type": "status",
+                "status": "loading",
+                "step": "connect",
+                "message": f"Connected — initializing {year} {event} ({actual_session})...",
+            },
         )
-        laps_data = await run_in_threadpool(
-            replay_service.get_race_replay_data, year, event, session
+
+        load_task = asyncio.create_task(
+            run_in_threadpool(replay_service.get_replay_timeline, year, event, actual_session, on_progress)
         )
-        
-        total_laps = positions_data.get("total_laps", 0)
-        drivers = positions_data.get("drivers", [])
-        driver_positions = positions_data.get("driver_positions", {})
-        lap_stats = laps_data.get("laps", {})
-        
-        # Send initial metadata
-        await websocket.send_json({
-            "type": "metadata",
-            "total_laps": total_laps,
-            "drivers": drivers,
-            "track_shape": positions_data.get("track_shape", {})
-        })
-        
-        # Stream lap by lap
-        for current_lap in range(1, total_laps + 1):
-            lap_update = {
-                "type": "lap_update",
-                "lap": current_lap,
-                "positions": {},
-                "stats": lap_stats.get(current_lap, {})
-            }
-            
-            for drv, drv_laps in driver_positions.items():
-                if current_lap in drv_laps:
-                    lap_update["positions"][drv] = drv_laps[current_lap]
-                    
-            await websocket.send_json(lap_update)
-            # Sleep to simulate live streaming (1.5 seconds per lap)
-            await asyncio.sleep(1.5)
-            
-        await websocket.send_json({"type": "end_of_session"})
-        
-        # Wait for client to close, or echo any incoming messages
-        while True:
-            data = await websocket.receive_text()
-            await websocket.send_json({"echo": data, "message": "Replay finished"})
-            
-    except WebSocketDisconnect:
-        print("Client disconnected from replay stream")
-    except Exception as e:
-        print(f"Error in websocket stream: {e}")
+        # Consume background exception if client disconnects mid-load to prevent unhandled Task warnings
+        load_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+        while not load_task.done():
+            while not progress_queue.empty():
+                await _ws_send_safe(websocket, progress_queue.get_nowait())
+            done, _ = await asyncio.wait({load_task}, timeout=0.4)
+            if done:
+                while not progress_queue.empty():
+                    await _ws_send_safe(websocket, progress_queue.get_nowait())
+
+        timeline = load_task.result()
+
+        # Send session metadata (track shape, drivers, total_laps, race control events)
+        await _ws_send_safe(
+            websocket,
+            {
+                "type": "metadata",
+                "total_laps": timeline.total_laps,
+                "duration_seconds": round(timeline.duration_seconds, 1),
+                "drivers": timeline.drivers,
+                "track_shape": timeline.track_shape,
+                "events": timeline.events,
+            },
+        )
+
+        state: Dict[str, Any] = {
+            "playing": bool(autoplay),
+            "speed": max(0.5, min(60.0, float(speed))),
+            "cursor": 0.0,
+            "stop": False,
+            "force_emit": True,
+            "last_sent_idx": -1,
+            "last_sent_lap": -1,
+        }
+        wake_event = asyncio.Event()
+
+        async def emit_current_frame() -> None:
+            idx = max(0, min(timeline.num_frames - 1, int(round(state["cursor"]))))
+            frame = timeline.get_frame(idx)
+            progress = round(idx / max(1, timeline.num_frames - 1), 4)
+
+            await _ws_send_safe(
+                websocket,
+                {
+                    "type": "position_update",
+                    "lap": frame["lap"],
+                    "total_laps": frame["total_laps"],
+                    "clock": frame["clock"],
+                    "elapsed_seconds": frame["elapsed_seconds"],
+                    "progress": progress,
+                    "track_status": frame["track_status"],
+                    "positions": frame["positions"],
+                    "playing": state["playing"],
+                    "speed": state["speed"],
+                },
+            )
+
+            if frame["lap"] != state["last_sent_lap"]:
+                state["last_sent_lap"] = frame["lap"]
+                await _ws_send_safe(
+                    websocket,
+                    {
+                        "type": "lap_update",
+                        "lap": frame["lap"],
+                        "total_laps": frame["total_laps"],
+                    },
+                )
+
+            state["last_sent_idx"] = idx
+
+        async def client_reader() -> None:
+            try:
+                while not state["stop"]:
+                    raw = await websocket.receive_text()
+                    try:
+                        cmd = json.loads(raw)
+                    except Exception:
+                        continue
+
+                    if not isinstance(cmd, dict):
+                        continue
+
+                    action = str(cmd.get("action") or cmd.get("type") or "").lower()
+                    if action == "play":
+                        if state["cursor"] >= timeline.num_frames - 1:
+                            state["cursor"] = 0.0
+                        state["playing"] = True
+                        state["force_emit"] = True
+                        wake_event.set()
+                    elif action == "pause":
+                        state["playing"] = False
+                        state["force_emit"] = True
+                        wake_event.set()
+                    elif action == "toggle":
+                        if not state["playing"] and state["cursor"] >= timeline.num_frames - 1:
+                            state["cursor"] = 0.0
+                        state["playing"] = not state["playing"]
+                        state["force_emit"] = True
+                        wake_event.set()
+                    elif action == "speed":
+                        try:
+                            new_speed = float(cmd.get("speed", state["speed"]))
+                            state["speed"] = max(0.5, min(60.0, new_speed))
+                            state["force_emit"] = True
+                            wake_event.set()
+                        except (TypeError, ValueError):
+                            pass
+                    elif action == "seek_lap":
+                        try:
+                            target_lap = int(float(cmd.get("lap", 1)))
+                            state["cursor"] = float(timeline.frame_index_for_lap(target_lap))
+                            state["force_emit"] = True
+                            wake_event.set()
+                        except (TypeError, ValueError):
+                            pass
+                    elif action == "seek_progress":
+                        try:
+                            prog = max(0.0, min(1.0, float(cmd.get("progress", 0.0))))
+                            state["cursor"] = prog * max(0, timeline.num_frames - 1)
+                            state["force_emit"] = True
+                            wake_event.set()
+                        except (TypeError, ValueError):
+                            pass
+                    elif action == "restart":
+                        state["cursor"] = 0.0
+                        state["playing"] = True
+                        state["force_emit"] = True
+                        wake_event.set()
+            except WebSocketDisconnect:
+                state["stop"] = True
+                wake_event.set()
+            except Exception:
+                state["stop"] = True
+                wake_event.set()
+
+        reader_task = asyncio.create_task(client_reader())
+        tick_interval = 0.25  # 4 Hz updates interpolated linearly in UI
+
         try:
-            await websocket.send_json({"type": "error", "message": str(e)})
+            # Emit initial grid/start snapshot immediately
+            await emit_current_frame()
+            state["force_emit"] = False
+
+            loop = asyncio.get_running_loop()
+            last_tick = loop.time()
+
+            while not state["stop"]:
+                wake_event.clear()
+                try:
+                    await asyncio.wait_for(wake_event.wait(), timeout=tick_interval)
+                except asyncio.TimeoutError:
+                    pass
+
+                if state["stop"]:
+                    break
+
+                now = loop.time()
+                dt_wall = min(1.0, max(0.0, now - last_tick))
+                last_tick = now
+
+                if state["playing"]:
+                    # Advance cursor by elapsed wall time * replay speed
+                    frames_delta = (dt_wall * state["speed"]) / timeline.dt
+                    state["cursor"] = min(float(timeline.num_frames - 1), state["cursor"] + frames_delta)
+
+                    idx_now = int(round(state["cursor"]))
+                    if idx_now != state["last_sent_idx"] or state["force_emit"]:
+                        state["force_emit"] = False
+                        await emit_current_frame()
+
+                    if state["cursor"] >= timeline.num_frames - 1:
+                        state["playing"] = False
+                        await _ws_send_safe(
+                            websocket,
+                            {
+                                "type": "end_of_session",
+                                "lap": timeline.total_laps,
+                                "total_laps": timeline.total_laps,
+                            },
+                        )
+                elif state["force_emit"]:
+                    state["force_emit"] = False
+                    await emit_current_frame()
+        finally:
+            state["stop"] = True
+            reader_task.cancel()
+            try:
+                await reader_task
+            except asyncio.CancelledError:
+                pass
+
+    except WebSocketDisconnect:
+        logger.info("Replay WS disconnected: %s %s [%s]", year, event, actual_session)
+    except Exception as e:
+        logger.error("Replay WS error for %s %s [%s]: %s", year, event, actual_session, e)
+        try:
+            await _ws_send_safe(websocket, {"type": "error", "message": str(e)})
             await websocket.close()
-        except:
+        except Exception:
             pass

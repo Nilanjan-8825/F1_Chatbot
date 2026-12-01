@@ -1,8 +1,20 @@
+import logging
+import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from api.routers import core, telemetry, strategy, replay, chat
-import db
-import os
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+    datefmt="%H:%M:%S",
+)
+# Keep third-party HTTP/FastF1 logs concise so app logs stay readable
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+logging.getLogger("fastf1").setLevel(logging.WARNING)
+
+logger = logging.getLogger("f1.app")
 
 app = FastAPI(title="F1 Race Dashboard API", version="2.0")
 
@@ -14,13 +26,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize DB on startup
+
 @app.on_event("startup")
 def startup_event():
-    if not os.path.exists('data'):
-        os.makedirs('data')
+    if not os.path.exists("data"):
+        os.makedirs("data")
+    logger.info("F1 Race Dashboard API started and ready")
 
-# Include routers
+
 app.include_router(core.router)
 app.include_router(telemetry.router)
 app.include_router(strategy.router)

@@ -1,15 +1,18 @@
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Any, Literal
 from pydantic import BaseModel
+
 
 class ChatRequest(BaseModel):
     question: str
     session_id: Optional[str] = None
     user: str = "guest"
 
+
 class VisualData(BaseModel):
-    type: str  
+    type: str
     title: str
-    data: Any  
+    data: Any
+
 
 class ChatResponse(BaseModel):
     session_id: str
@@ -19,7 +22,20 @@ class ChatResponse(BaseModel):
     needs_clarification: bool = False
     clarification_question: Optional[str] = None
 
+
 class SupervisorOutput(BaseModel):
-    next_node: str
+    year: Optional[int] = None
+    event: Optional[str] = None
+    session_type: Optional[str] = None
+    next_node: Literal[
+        "ScheduleWorker",
+        "SeasonResultsWorker",
+        "ResultsWorker",
+        "LapsWorker",
+        "TelemetryWorker",
+        "WeatherWorker",
+        "StrategyWorker",
+        "FINISH",
+    ]
     needs_clarification: bool = False
     clarification_question: Optional[str] = None
