@@ -27,7 +27,7 @@ An intelligent, multi-agent conversational AI and REST API for Formula 1 data an
 
 1. **Clone the repository:**
    ```bash
-   git clone <your-repo-url>
+   git clone https://github.com/Nilanjan-8825/F1_Chatbot.git
    cd F1_project
    ```
 
@@ -54,7 +54,7 @@ An intelligent, multi-agent conversational AI and REST API for Formula 1 data an
 
 5. **Run the Application:**
    ```bash
-   uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+   uvicorn main:app --host 0.0.0.0 --port 8000
    ```
 
 ## API Endpoints
