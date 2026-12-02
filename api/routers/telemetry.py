@@ -144,13 +144,20 @@ def get_qualifying(year: int = 2024, event: str = "Bahrain"):
 
             team_name = _clean_str(row.get("TeamName"))
             team_color = _clean_color(row.get("TeamColor"), team_name)
+            headshot = _clean_str(row.get("HeadshotUrl"))
+            if headshot and ".transform/1col/" in headshot:
+                headshot = headshot.replace(".transform/1col/", ".transform/2col/")
+            num_raw = _clean_str(row.get("DriverNumber"))
+            num = int(float(num_raw)) if num_raw and num_raw.replace(".", "", 1).isdigit() else None
 
             formatted.append({
                 "position": int(float(row["Position"])) if pd.notna(row.get("Position")) else None,
                 "driver": _clean_str(row.get("Abbreviation")),
                 "full_name": _clean_str(row.get("FullName")),
+                "number": num,
                 "team": team_name,
                 "teamColor": team_color,
+                "headshot_url": headshot,
                 "q1": _format_timedelta(q1),
                 "q2": _format_timedelta(q2),
                 "q3": _format_timedelta(q3),

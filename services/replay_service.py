@@ -1001,6 +1001,8 @@ class ReplayTimeline:
                 "full_name": drv.get("full_name", code),
                 "team": drv.get("team", ""),
                 "color": drv.get("color", "#E10600"),
+                "number": drv.get("number"),
+                "headshot_url": drv.get("headshot_url", ""),
                 "x": x_val,
                 "y": y_val,
                 "lap": current_lap,
@@ -1080,6 +1082,8 @@ class ReplayTimeline:
                 "full_name": e["full_name"],
                 "team": e["team"],
                 "color": e["color"],
+                "number": e["number"],
+                "headshot_url": e["headshot_url"],
                 "x": e["x"],
                 "y": e["y"],
                 "position": e["position"],
@@ -1302,6 +1306,10 @@ def get_driver_info(session) -> List[Dict[str, Any]]:
             grid_raw = row.get("GridPosition")
             grid_pos = int(float(grid_raw)) if pd.notna(grid_raw) and float(grid_raw) > 0 else (idx + 1)
 
+            headshot = _clean_str(row.get("HeadshotUrl"))
+            if headshot and ".transform/1col/" in headshot:
+                headshot = headshot.replace(".transform/1col/", ".transform/2col/")
+
             seen_codes.add(code)
             drivers.append({
                 "code": code,
@@ -1310,6 +1318,8 @@ def get_driver_info(session) -> List[Dict[str, Any]]:
                 "number": num,
                 "color": color,
                 "grid_position": grid_pos,
+                "headshot_url": headshot,
+                "country_code": _clean_str(row.get("CountryCode")),
             })
 
     # Fallback / supplement from session.laps if results missed any drivers

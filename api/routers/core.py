@@ -3,6 +3,7 @@ import requests
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 from services.fastf1_service import FastF1Service
+from services.replay_service import _clean_color, _clean_str, _safe_attr
 
 logger = logging.getLogger("f1.core")
 router = APIRouter()
@@ -49,9 +50,20 @@ def get_standings(year: int = 2024):
 
         formatted_standings = []
         for s in standings:
+            drv = s.get("Driver", {})
+            constructors = s.get("Constructors", [])
+            team_name = constructors[0].get("name", "") if constructors else ""
+            full_name = f"{drv.get('givenName', '')} {drv.get('familyName', '')}".strip()
+            perm_num = drv.get("permanentNumber")
             formatted_standings.append({
                 "position": int(s["position"]),
-                "driver": s["Driver"].get("code", s["Driver"]["familyName"][:3].upper()),
+                "driver": drv.get("code", drv.get("familyName", "DRV")[:3].upper()),
+                "full_name": full_name,
+                "team": team_name,
+                "team_color": _clean_color(None, team_name),
+                "number": int(perm_num) if str(perm_num or "").isdigit() else None,
+                "nationality": drv.get("nationality", ""),
+                "wins": int(s.get("wins", 0)),
                 "points": float(s["points"]),
             })
 
@@ -60,11 +72,11 @@ def get_standings(year: int = 2024):
     except Exception as e:
         logger.warning("Standings fetch failed for %s, returning fallback: %s", year, e)
         return [
-            {"position": 1, "driver": "VER", "points": 393},
-            {"position": 2, "driver": "NOR", "points": 331},
-            {"position": 3, "driver": "LEC", "points": 307},
-            {"position": 4, "driver": "PIA", "points": 262},
-            {"position": 5, "driver": "SAI", "points": 244},
+            {"position": 1, "driver": "VER", "full_name": "Max Verstappen", "team": "Red Bull", "team_color": "#3671C6", "number": 1, "wins": 9, "points": 437},
+            {"position": 2, "driver": "NOR", "full_name": "Lando Norris", "team": "McLaren", "team_color": "#FF8000", "number": 4, "wins": 4, "points": 374},
+            {"position": 3, "driver": "LEC", "full_name": "Charles Leclerc", "team": "Ferrari", "team_color": "#E80020", "number": 16, "wins": 3, "points": 356},
+            {"position": 4, "driver": "PIA", "full_name": "Oscar Piastri", "team": "McLaren", "team_color": "#FF8000", "number": 81, "wins": 2, "points": 292},
+            {"position": 5, "driver": "SAI", "full_name": "Carlos Sainz", "team": "Ferrari", "team_color": "#E80020", "number": 55, "wins": 2, "points": 290},
         ]
 
 
@@ -72,24 +84,36 @@ def get_standings(year: int = 2024):
 def get_drivers(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     try:
         sess = FastF1Service.get_session(year, event, session)
-        results = sess.results
+        results = _safe_attr(sess, "results")
         drivers = []
         seen = set()
 
         if results is not None and not results.empty:
             for _, row in results.iterrows():
-                abbr = str(row.get("Abbreviation", "") or "").strip()
-                if not abbr or abbr.lower() == "nan" or abbr in seen:
+                abbr = _clean_str(row.get("Abbreviation"))
+                if not abbr or abbr in seen:
                     continue
                 seen.add(abbr)
-                full_name = str(row.get("FullName", "") or abbr).strip()
+                full_name = _clean_str(row.get("FullName"), abbr)
+                team_name = _clean_str(row.get("TeamName"))
+                num_raw = _clean_str(row.get("DriverNumber"))
+                num = int(float(num_raw)) if num_raw and num_raw.replace(".", "", 1).isdigit() else None
+                headshot = _clean_str(row.get("HeadshotUrl"))
+                if headshot and ".transform/1col/" in headshot:
+                    headshot = headshot.replace(".transform/1col/", ".transform/2col/")
+
                 drivers.append({
                     "abbreviation": abbr,
-                    "full_name": full_name if full_name.lower() != "nan" else abbr,
+                    "full_name": full_name,
+                    "number": num,
+                    "team": team_name,
+                    "team_color": _clean_color(row.get("TeamColor"), team_name),
+                    "headshot_url": headshot,
                 })
 
-        if not drivers and sess.laps is not None and not sess.laps.empty:
-            for drv in sess.laps["Driver"].dropna().unique():
+        laps = _safe_attr(sess, "laps")
+        if not drivers and laps is not None and not laps.empty:
+            for drv in laps["Driver"].dropna().unique():
                 abbr = str(drv).strip()
                 if abbr and abbr not in seen:
                     seen.add(abbr)
