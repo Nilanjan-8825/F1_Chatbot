@@ -1,26 +1,58 @@
-# Virtual environments
+# Python virtual environments
 f1/
 venv/
 .venv/
+env/
 ENV/
 
-# Secrets & local environment files (NEVER commit real secrets)
+# Secrets & credentials (NEVER commit real secrets)
 .env
 .env.*
 !.env.example
 *service-account*.json
+*credentials*.json
 *.pem
 *.key
 
-# Python bytecode & test caches
+# Python bytecode, test & linter caches
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
+.Python
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.cache/
 
-# FastF1 & local runtime data caches
+# FastF1, HTTP & runtime caches (recreated dynamically in /tmp on Cloud Run)
+cache/
 fastf1_cache/
 fasstf1_cache/
 fastf1_http_cache.sqlite*
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.ff1pkl
+*.pkl
 data/
+2018/
+2019/
+2020/
+2021/
+2022/
+2023/
+2024/
+2025/
+2026/
 20*/
+
+# Scratch, logs, editor & OS metadata
+scratch/
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
