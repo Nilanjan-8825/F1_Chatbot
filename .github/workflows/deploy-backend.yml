@@ -60,6 +60,13 @@ jobs:
       IMAGE_URI: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/f1-repo/f1-backend:${{ github.sha }}
 
     steps:
+      - name: Verify GitHub Repository Variables Configured
+        run: |
+          if [ -z "${{ vars.GCP_PROJECT_ID }}" ] || [ -z "${{ vars.WIF_PROVIDER }}" ]; then
+            echo "::error::Missing GitHub Repository Variables! Run scripts/setup_gcp_security.ps1 locally and add GCP_PROJECT_ID, GCP_REGION, WIF_PROVIDER, WIF_SERVICE_ACCOUNT, RUNTIME_SERVICE_ACCOUNT, and ALLOWED_ORIGINS under Repo Settings -> Secrets and variables -> Actions -> Variables."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -79,14 +86,16 @@ jobs:
         run: docker build --tag "${IMAGE_URI}" .
 
       - name: Trivy Container Vulnerability Gate (CRITICAL CVEs)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: "${{ env.IMAGE_URI }}"
-          format: "table"
-          exit-code: "1"
-          ignore-unfixed: true
-          vuln-type: "os,library"
-          severity: "CRITICAL"
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "${HOME}/.cache/trivy:/root/.cache/" \
+            ghcr.io/aquasecurity/trivy:latest image \
+            --scanners vuln \
+            --severity CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            "${IMAGE_URI}"
 
       - name: Push Verified Image to Artifact Registry
         run: docker push "${IMAGE_URI}"
@@ -114,7 +123,7 @@ jobs:
             ENV=production
             DB_BACKEND=firestore
             GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }}
-            ALLOWED_ORIGINS=${{ vars.ALLOWED_ORIGINS }}
+            ALLOWED_ORIGINS="${{ vars.ALLOWED_ORIGINS }}"
             RATE_LIMIT_API_PER_MIN=90
             RATE_LIMIT_CHAT_PER_MIN=8
             RATE_LIMIT_CHAT_PER_HOUR=40

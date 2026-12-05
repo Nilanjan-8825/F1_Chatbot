@@ -77,9 +77,9 @@ _PROCESS_IP_SALT = secrets.token_hex(16)
 
 
 def get_allowed_origins() -> List[str]:
-    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
+    raw = os.getenv("ALLOWED_ORIGINS", "").strip().strip('"').strip("'")
     if raw:
-        return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+        return [o.strip().rstrip("/") for o in re.split(r"[,\s;|]+", raw) if o.strip()]
     return [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
