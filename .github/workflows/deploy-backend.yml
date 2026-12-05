@@ -1,0 +1,131 @@
+name: Backend Security & Cloud Run Deploy
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: backend-cloudrun-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  security-gate:
+    name: Secret Scan, SAST & Dependency Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks Secret Scanner
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install security scanners & production dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit pip-audit -r requirements.prod.txt
+
+      - name: Python Syntax & Import Verification
+        run: python -m compileall -q main.py db.py security.py api services models
+
+      - name: Bandit SAST Security Scan (Medium/High Severity)
+        run: bandit -r main.py db.py security.py api services models -ll -ii
+
+      - name: Dependency CVE Audit (pip-audit)
+        run: pip-audit -r requirements.prod.txt
+
+  build-scan-deploy:
+    name: Build, Scan Image & Deploy to Cloud Run
+    needs: [security-gate]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      IMAGE_URI: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/f1-repo/f1-backend:${{ github.sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Keyless OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK & Docker Auth
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Artifact Registry Docker Auth
+        run: gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Build Hardened Non-Root Container
+        run: docker build --tag "${IMAGE_URI}" .
+
+      - name: Trivy Container Vulnerability Gate (CRITICAL CVEs)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "${{ env.IMAGE_URI }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL"
+
+      - name: Push Verified Image to Artifact Registry
+        run: docker push "${IMAGE_URI}"
+
+      - name: Deploy to Cloud Run (Scale-to-Zero + Hard Instance Cap)
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: f1-backend
+          region: ${{ vars.GCP_REGION }}
+          image: ${{ env.IMAGE_URI }}
+          service_account: ${{ vars.RUNTIME_SERVICE_ACCOUNT }}
+          flags: >-
+            --allow-unauthenticated
+            --min-instances=0
+            --max-instances=2
+            --cpu=1
+            --memory=2Gi
+            --concurrency=25
+            --cpu-throttling
+            --timeout=1200
+          secrets: |-
+            GEMINI_API_KEY=GEMINI_API_KEY:latest
+          env_vars: |-
+            ENV=production
+            DB_BACKEND=firestore
+            GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }}
+            ALLOWED_ORIGINS=${{ vars.ALLOWED_ORIGINS }}
+            RATE_LIMIT_API_PER_MIN=90
+            RATE_LIMIT_CHAT_PER_MIN=8
+            RATE_LIMIT_CHAT_PER_HOUR=40
+            GLOBAL_CHAT_DAILY_LIMIT=500
+          labels: |-
+            app=f1-data-hub
+            component=backend
+            env=prod
+            managed-by=github-actions
+
+      - name: Post-Deploy /healthz Smoke Test
+        run: |
+          echo "Verifying Cloud Run readiness at ${{ steps.deploy.outputs.url }}/healthz"
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 "${{ steps.deploy.outputs.url }}/healthz"

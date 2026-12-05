@@ -1,8 +1,26 @@
+# Virtual environments
 f1/
-.env
-__pycache__/
-fastf1_http_cache.sqlite
-fasstf1_cache
-20*/
 venv/
 .venv/
+ENV/
+
+# Secrets & local environment files (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+*service-account*.json
+*.pem
+*.key
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# FastF1 & local runtime data caches
+fastf1_cache/
+fasstf1_cache/
+fastf1_http_cache.sqlite*
+data/
+20*/

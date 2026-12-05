@@ -12,6 +12,7 @@ Handles data processing and time-synchronized frame generation for race replays:
 
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -54,8 +55,8 @@ TRACK_STATUS_MAP: Dict[str, Dict[str, str]] = {
 }
 
 
-# Bounded caches for pre-computed replay structures
-_MAX_CACHE_ITEMS = 4
+# Bounded caches for pre-computed replay structures (tighter cap on Cloud Run)
+_MAX_CACHE_ITEMS = int(os.getenv("REPLAY_MAX_CACHE_ITEMS", "2" if os.getenv("K_SERVICE") else "4"))
 _cache_lock = threading.Lock()
 _timeline_cache: "OrderedDict[Tuple[int, str, str], ReplayTimeline]" = OrderedDict()
 _replay_data_cache: "OrderedDict[Tuple[int, str, str], Dict[str, Any]]" = OrderedDict()

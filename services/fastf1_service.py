@@ -3,26 +3,36 @@ import os
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, List, Tuple
 import fastf1
 
-if not os.path.exists("fastf1_cache"):
-    os.makedirs("fastf1_cache")
-fastf1.Cache.enable_cache("fastf1_cache")
+_IS_CLOUD_RUN = bool(os.getenv("K_SERVICE"))
+FASTF1_CACHE_DIR = os.getenv(
+    "FASTF1_CACHE_DIR",
+    "/tmp/fastf1_cache" if _IS_CLOUD_RUN else "fastf1_cache",
+)
+os.makedirs(FASTF1_CACHE_DIR, exist_ok=True)
+fastf1.Cache.enable_cache(FASTF1_CACHE_DIR)
 
 logger = logging.getLogger("f1.fastf1")
 
 
 class FastF1Service:
     """
-    Thread-safe FastF1 session & schedule cache.
+    Thread-safe FastF1 session & schedule cache with Cloud Run memory/tmpfs protection.
 
-    Consolidates cache entries per (year, event, session) instead of splitting
-    by boolean flags, and uses per-session locks so loading one session never
-    blocks unrelated API endpoints.
+    - Bounds in-memory cached sessions (`FASTF1_MAX_MEM_SESSIONS`, default 2 on Cloud Run)
+    - Enforces a disk/tmpfs quota (`FASTF1_MAX_CACHE_MB`, default 350 MB on Cloud Run)
+      by evicting oldest cache files so `/tmp` never triggers container OOM kills.
     """
 
-    MAX_CACHED_SESSIONS = 6
+    MAX_CACHED_SESSIONS = int(
+        os.getenv("FASTF1_MAX_MEM_SESSIONS", "2" if _IS_CLOUD_RUN else "6")
+    )
+    MAX_CACHE_MB = int(
+        os.getenv("FASTF1_MAX_CACHE_MB", "350" if _IS_CLOUD_RUN else "4096")
+    )
+
     _session_cache: "OrderedDict[Tuple[int, str, str], Dict[str, Any]]" = OrderedDict()
     _schedule_cache: Dict[int, Any] = {}
     _meta_lock = threading.Lock()
@@ -32,8 +42,54 @@ class FastF1Service:
     def _get_session_lock(cls, key: Tuple[int, str, str]) -> threading.Lock:
         with cls._meta_lock:
             if key not in cls._session_locks:
+                # Prevent unbounded lock dictionary growth from distinct queries
+                if len(cls._session_locks) > 128:
+                    cls._session_locks.clear()
                 cls._session_locks[key] = threading.Lock()
             return cls._session_locks[key]
+
+    @classmethod
+    def _enforce_cache_disk_budget(cls) -> None:
+        max_bytes = cls.MAX_CACHE_MB * 1024 * 1024
+        if max_bytes <= 0 or not os.path.isdir(FASTF1_CACHE_DIR):
+            return
+
+        files: List[Tuple[float, int, str]] = []
+        total_bytes = 0
+        try:
+            for root, _, filenames in os.walk(FASTF1_CACHE_DIR):
+                for fname in filenames:
+                    fpath = os.path.join(root, fname)
+                    try:
+                        st = os.stat(fpath)
+                        total_bytes += st.st_size
+                        files.append((st.st_mtime, st.st_size, fpath))
+                    except OSError:
+                        continue
+
+            if total_bytes <= max_bytes:
+                return
+
+            # Evict oldest cached files until below 80% of budget
+            target_bytes = int(max_bytes * 0.8)
+            files.sort(key=lambda item: item[0])
+            evicted = 0
+            for _, fsize, fpath in files:
+                if total_bytes <= target_bytes:
+                    break
+                try:
+                    os.unlink(fpath)
+                    total_bytes -= fsize
+                    evicted += 1
+                except OSError:
+                    continue
+            logger.info(
+                "Pruned %d old FastF1 cache files (remaining=%.1f MB)",
+                evicted,
+                total_bytes / (1024 * 1024),
+            )
+        except Exception as exc:
+            logger.warning("FastF1 cache budget check warning: %s", exc)
 
     @classmethod
     def get_session(
@@ -96,6 +152,7 @@ class FastF1Service:
                 while len(cls._session_cache) > cls.MAX_CACHED_SESSIONS:
                     cls._session_cache.popitem(last=False)
 
+            cls._enforce_cache_disk_budget()
             return sess
 
     @classmethod
@@ -108,5 +165,7 @@ class FastF1Service:
         logger.info("Fetching FastF1 season schedule for %s", year)
         schedule = fastf1.get_event_schedule(year)
         with cls._meta_lock:
+            if len(cls._schedule_cache) > 16:
+                cls._schedule_cache.clear()
             cls._schedule_cache[year] = schedule
         return schedule

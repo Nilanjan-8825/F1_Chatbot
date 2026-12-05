@@ -1,20 +1,42 @@
+import logging
 import math
 import pandas as pd
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from services.fastf1_service import FastF1Service
 from services.replay_service import sanitize_for_json, _clean_color, _clean_str, _format_timedelta
+from security import (
+    safe_http_error,
+    validate_drivers,
+    validate_event,
+    validate_lap,
+    validate_session,
+    validate_year,
+)
 
+logger = logging.getLogger("f1.telemetry")
 router = APIRouter()
 
 
 @router.get("/api/telemetry")
-def get_telemetry(year: int = 2024, event: str = "Bahrain", session: str = "R", drivers: str = None, lap: str = None):
+def get_telemetry(
+    year: int = 2024,
+    event: str = "Bahrain",
+    session: str = "R",
+    drivers: str = None,
+    lap: str = None,
+):
+    year = validate_year(year)
+    event = validate_event(event)
+    session = validate_session(session)
+    parsed_drivers = validate_drivers(drivers, max_count=5)
+    parsed_lap = validate_lap(lap)
+
     try:
         sess = FastF1Service.get_session(year, event, session, with_telemetry=True)
         telemetry_data = {}
 
-        if drivers:
-            driver_list = [d.strip() for d in drivers.split(",") if d.strip()]
+        if parsed_drivers:
+            driver_list = parsed_drivers
         elif sess.results is not None and not sess.results.empty:
             driver_list = sess.results.head(2)["Abbreviation"].dropna().tolist()
         else:
@@ -25,8 +47,8 @@ def get_telemetry(year: int = 2024, event: str = "Bahrain", session: str = "R", 
             if driver_laps.empty:
                 continue
 
-            if lap and str(lap).isdigit():
-                selected_laps = driver_laps[driver_laps["LapNumber"] == int(lap)]
+            if parsed_lap is not None:
+                selected_laps = driver_laps[driver_laps["LapNumber"] == parsed_lap]
                 if selected_laps.empty:
                     continue
                 selected_lap = selected_laps.iloc[0]
@@ -47,26 +69,34 @@ def get_telemetry(year: int = 2024, event: str = "Bahrain", session: str = "R", 
 
         return sanitize_for_json(telemetry_data)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise safe_http_error(logger, f"get_telemetry({year}, {event}, {session})", e)
 
 
 @router.get("/api/tire-degradation")
-def get_tire_degradation(year: int = 2024, event: str = "Bahrain", session: str = "R", drivers: str = None):
+def get_tire_degradation(
+    year: int = 2024,
+    event: str = "Bahrain",
+    session: str = "R",
+    drivers: str = None,
+):
+    year = validate_year(year)
+    event = validate_event(event)
+    session = validate_session(session)
+    parsed_drivers = validate_drivers(drivers, max_count=22)
+
     try:
         sess = FastF1Service.get_session(year, event, session)
         laps = sess.laps
         if laps is None or laps.empty:
             return []
 
-        if drivers:
-            driver_list = [d.strip() for d in drivers.split(",") if d.strip()]
-            laps = laps.pick_drivers(driver_list)
+        if parsed_drivers:
+            laps = laps.pick_drivers(parsed_drivers)
 
         valid = laps[laps["LapTime"].notna() & laps["Compound"].notna()].copy()
         if valid.empty:
             return []
 
-        # Exclude pit in/out laps and extreme safety-car/red-flag outliers for clean curves
         if "PitInTime" in valid.columns and "PitOutTime" in valid.columns:
             clean = valid[valid["PitInTime"].isna() & valid["PitOutTime"].isna()]
             if not clean.empty:
@@ -98,7 +128,9 @@ def get_tire_degradation(year: int = 2024, event: str = "Bahrain", session: str 
                 "wet": None,
             }
             if not lap_slice.empty:
-                grouped = lap_slice.groupby(lap_slice["Compound"].astype(str).str.upper())["lap_sec"].median()
+                grouped = lap_slice.groupby(lap_slice["Compound"].astype(str).str.upper())[
+                    "lap_sec"
+                ].median()
                 for comp_upper, key_name in compounds_map.items():
                     if comp_upper in grouped and math.isfinite(float(grouped[comp_upper])):
                         row_obj[key_name] = round(float(grouped[comp_upper]), 3)
@@ -106,11 +138,14 @@ def get_tire_degradation(year: int = 2024, event: str = "Bahrain", session: str 
 
         return sanitize_for_json(chart_rows)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise safe_http_error(logger, f"get_tire_degradation({year}, {event}, {session})", e)
 
 
 @router.get("/api/qualifying")
 def get_qualifying(year: int = 2024, event: str = "Bahrain"):
+    year = validate_year(year)
+    event = validate_event(event)
+
     try:
         sess = FastF1Service.get_session(year, event, "Q")
         results = sess.results
@@ -139,7 +174,12 @@ def get_qualifying(year: int = 2024, event: str = "Bahrain"):
 
             best_time = q3 if pd.notna(q3) else (q2 if pd.notna(q2) else q1)
             gap = None
-            if best_time is not None and pole_time is not None and pd.notna(best_time) and pd.notna(pole_time):
+            if (
+                best_time is not None
+                and pole_time is not None
+                and pd.notna(best_time)
+                and pd.notna(pole_time)
+            ):
                 gap = round(float((best_time - pole_time).total_seconds()), 3)
 
             team_name = _clean_str(row.get("TeamName"))
@@ -150,29 +190,43 @@ def get_qualifying(year: int = 2024, event: str = "Bahrain"):
             num_raw = _clean_str(row.get("DriverNumber"))
             num = int(float(num_raw)) if num_raw and num_raw.replace(".", "", 1).isdigit() else None
 
-            formatted.append({
-                "position": int(float(row["Position"])) if pd.notna(row.get("Position")) else None,
-                "driver": _clean_str(row.get("Abbreviation")),
-                "full_name": _clean_str(row.get("FullName")),
-                "number": num,
-                "team": team_name,
-                "teamColor": team_color,
-                "headshot_url": headshot,
-                "q1": _format_timedelta(q1),
-                "q2": _format_timedelta(q2),
-                "q3": _format_timedelta(q3),
-                "gap_to_pole": gap,
-                "eliminated_in": eliminated_in,
-            })
+            formatted.append(
+                {
+                    "position": int(float(row["Position"])) if pd.notna(row.get("Position")) else None,
+                    "driver": _clean_str(row.get("Abbreviation")),
+                    "full_name": _clean_str(row.get("FullName")),
+                    "number": num,
+                    "team": team_name,
+                    "teamColor": team_color,
+                    "headshot_url": headshot,
+                    "q1": _format_timedelta(q1),
+                    "q2": _format_timedelta(q2),
+                    "q3": _format_timedelta(q3),
+                    "gap_to_pole": gap,
+                    "eliminated_in": eliminated_in,
+                }
+            )
 
         formatted.sort(key=lambda x: x["position"] if x["position"] is not None else 999)
         return sanitize_for_json(formatted)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise safe_http_error(logger, f"get_qualifying({year}, {event})", e)
 
 
 @router.get("/api/sector-times")
-def get_sector_times(year: int = 2024, event: str = "Bahrain", session: str = "R", drivers: str = None, lap: str = None):
+def get_sector_times(
+    year: int = 2024,
+    event: str = "Bahrain",
+    session: str = "R",
+    drivers: str = None,
+    lap: str = None,
+):
+    year = validate_year(year)
+    event = validate_event(event)
+    session = validate_session(session)
+    parsed_drivers = validate_drivers(drivers, max_count=22)
+    parsed_lap = validate_lap(lap)
+
     try:
         sess = FastF1Service.get_session(year, event, session)
         laps = sess.laps
@@ -193,8 +247,8 @@ def get_sector_times(year: int = 2024, event: str = "Bahrain", session: str = "R
         best_s3 = round(float(valid_laps["Sector3Time"].min().total_seconds()), 3)
         best_lap = round(float(valid_laps["LapTime"].min().total_seconds()), 3)
 
-        if drivers:
-            driver_list = [d.strip() for d in drivers.split(",") if d.strip()]
+        if parsed_drivers:
+            driver_list = parsed_drivers
         else:
             driver_list = valid_laps["Driver"].dropna().unique().tolist()
 
@@ -208,8 +262,8 @@ def get_sector_times(year: int = 2024, event: str = "Bahrain", session: str = "R
             drv_pb_s2 = round(float(drv_laps["Sector2Time"].min().total_seconds()), 3)
             drv_pb_s3 = round(float(drv_laps["Sector3Time"].min().total_seconds()), 3)
 
-            if lap and str(lap).isdigit():
-                chosen_df = drv_laps[drv_laps["LapNumber"] == int(lap)]
+            if parsed_lap is not None:
+                chosen_df = drv_laps[drv_laps["LapNumber"] == parsed_lap]
                 if chosen_df.empty:
                     continue
                 chosen = chosen_df.iloc[0]
@@ -223,23 +277,25 @@ def get_sector_times(year: int = 2024, event: str = "Bahrain", session: str = "R
             s3 = round(float(chosen["Sector3Time"].total_seconds()), 3)
             lt = round(float(chosen["LapTime"].total_seconds()), 3)
 
-            rows.append({
-                "driver": str(drv),
-                "lap": int(float(chosen["LapNumber"])),
-                "s1": s1,
-                "s2": s2,
-                "s3": s3,
-                "lapTime": lt,
-                "isS1Purple": s1 <= best_s1,
-                "isS2Purple": s2 <= best_s2,
-                "isS3Purple": s3 <= best_s3,
-                "isLapPurple": lt <= best_lap,
-                "isS1Green": (s1 > best_s1) and (s1 <= drv_pb_s1),
-                "isS2Green": (s2 > best_s2) and (s2 <= drv_pb_s2),
-                "isS3Green": (s3 > best_s3) and (s3 <= drv_pb_s3),
-            })
+            rows.append(
+                {
+                    "driver": str(drv),
+                    "lap": int(float(chosen["LapNumber"])),
+                    "s1": s1,
+                    "s2": s2,
+                    "s3": s3,
+                    "lapTime": lt,
+                    "isS1Purple": s1 <= best_s1,
+                    "isS2Purple": s2 <= best_s2,
+                    "isS3Purple": s3 <= best_s3,
+                    "isLapPurple": lt <= best_lap,
+                    "isS1Green": (s1 > best_s1) and (s1 <= drv_pb_s1),
+                    "isS2Green": (s2 > best_s2) and (s2 <= drv_pb_s2),
+                    "isS3Green": (s3 > best_s3) and (s3 <= drv_pb_s3),
+                }
+            )
 
         rows.sort(key=lambda r: r["lapTime"])
         return sanitize_for_json(rows)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise safe_http_error(logger, f"get_sector_times({year}, {event}, {session})", e)

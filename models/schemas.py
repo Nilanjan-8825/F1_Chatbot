@@ -1,16 +1,29 @@
 from typing import Optional, List, Any, Literal
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 
 class ChatRequest(BaseModel):
-    question: str
-    session_id: Optional[str] = None
-    user: str = "guest"
+    question: str = Field(..., min_length=2, max_length=500)
+    session_id: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
+    user: str = Field(default="Guest", max_length=40)
+
+    @field_validator("question")
+    @classmethod
+    def sanitize_question(cls, val: str) -> str:
+        # Strip ASCII control characters (except newline/tab)
+        cleaned = "".join(ch for ch in val if ch in ("\n", "\t") or ord(ch) >= 32).strip()
+        if len(cleaned) < 2:
+            raise ValueError("Question must be at least 2 characters long.")
+        return cleaned
 
 
 class VisualData(BaseModel):
-    type: str
-    title: str
+    type: str = Field(..., max_length=32)
+    title: str = Field(..., max_length=160)
     data: Any
 
 

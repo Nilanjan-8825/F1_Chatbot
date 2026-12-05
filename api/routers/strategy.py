@@ -1,9 +1,18 @@
+import logging
 import math
 import pandas as pd
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from services.fastf1_service import FastF1Service
 from services.replay_service import sanitize_for_json, _safe_attr
+from security import (
+    safe_http_error,
+    validate_drivers,
+    validate_event,
+    validate_session,
+    validate_year,
+)
 
+logger = logging.getLogger("f1.strategy")
 router = APIRouter()
 
 
@@ -24,6 +33,10 @@ def _format_session_clock(td) -> str:
 
 @router.get("/api/weather")
 def get_weather(year: int = 2024, event: str = "Bahrain", session: str = "R"):
+    year = validate_year(year)
+    event = validate_event(event)
+    session = validate_session(session)
+
     try:
         sess = FastF1Service.get_session(year, event, session, with_weather=True)
         weather = _safe_attr(sess, "weather_data")
@@ -43,29 +56,34 @@ def get_weather(year: int = 2024, event: str = "Bahrain", session: str = "R"):
             rain = bool(row["Rainfall"]) if pd.notna(row.get("Rainfall")) else False
             pres = round(float(row["Pressure"]), 1) if pd.notna(row.get("Pressure")) else None
 
-            records.append({
-                "time": _format_session_clock(row.get("Time")),
-                # camelCase keys used by WeatherWidget UI
-                "airTemp": air,
-                "trackTemp": track,
-                "windSpeed": wind,
-                "windDirection": wdir,
-                # snake_case keys preserved for API compatibility
-                "air_temp": air,
-                "track_temp": track,
-                "humidity": hum,
-                "wind_speed": wind,
-                "wind_direction": wdir,
-                "rainfall": rain,
-                "pressure": pres,
-            })
+            records.append(
+                {
+                    "time": _format_session_clock(row.get("Time")),
+                    "airTemp": air,
+                    "trackTemp": track,
+                    "windSpeed": wind,
+                    "windDirection": wdir,
+                    "air_temp": air,
+                    "track_temp": track,
+                    "humidity": hum,
+                    "wind_speed": wind,
+                    "wind_direction": wdir,
+                    "rainfall": rain,
+                    "pressure": pres,
+                }
+            )
         return sanitize_for_json(records)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise safe_http_error(logger, f"get_weather({year}, {event}, {session})", e)
 
 
 @router.get("/api/pit-stops")
 def get_pit_stops(year: int = 2024, event: str = "Bahrain", session: str = "R", driver: str = None):
+    year = validate_year(year)
+    event = validate_event(event)
+    session = validate_session(session)
+    parsed_driver = validate_drivers(driver, max_count=1)
+
     try:
         sess = FastF1Service.get_session(year, event, session)
         laps = sess.laps
@@ -74,8 +92,8 @@ def get_pit_stops(year: int = 2024, event: str = "Bahrain", session: str = "R", 
 
         total_laps = int(float(laps["LapNumber"].dropna().max()))
 
-        if driver:
-            driver_list = [driver]
+        if parsed_driver:
+            driver_list = parsed_driver
         elif sess.results is not None and not sess.results.empty:
             driver_list = [
                 str(r["Abbreviation"]).strip()
@@ -101,14 +119,16 @@ def get_pit_stops(year: int = 2024, event: str = "Bahrain", session: str = "R", 
                 start_lap = int(float(stint_laps["LapNumber"].min()))
                 end_lap = int(float(stint_laps["LapNumber"].max()))
                 duration = max(1, end_lap - start_lap + 1)
-                stints.append({
-                    "stint": int(float(stint_num)),
-                    "compound": compound,
-                    "start_lap": start_lap,
-                    "end_lap": end_lap,
-                    "laps": duration,
-                    "duration": duration,
-                })
+                stints.append(
+                    {
+                        "stint": int(float(stint_num)),
+                        "compound": compound,
+                        "start_lap": start_lap,
+                        "end_lap": end_lap,
+                        "laps": duration,
+                        "duration": duration,
+                    }
+                )
 
             stops = []
             pit_laps = driver_laps[driver_laps["PitInTime"].notna()]
@@ -130,29 +150,41 @@ def get_pit_stops(year: int = 2024, event: str = "Bahrain", session: str = "R", 
                     if math.isfinite(diff) and diff > 0:
                         pit_duration = round(diff, 3)
 
-                stops.append({
-                    "lap": lap_num,
-                    "pit_duration_seconds": pit_duration,
-                    "compound_before": compound_before,
-                    "compound_after": compound_after,
-                    "tyre_life_before": int(float(pit_lap["TyreLife"])) if pd.notna(pit_lap.get("TyreLife")) else None,
-                })
+                stops.append(
+                    {
+                        "lap": lap_num,
+                        "pit_duration_seconds": pit_duration,
+                        "compound_before": compound_before,
+                        "compound_after": compound_after,
+                        "tyre_life_before": (
+                            int(float(pit_lap["TyreLife"]))
+                            if pd.notna(pit_lap.get("TyreLife"))
+                            else None
+                        ),
+                    }
+                )
 
             if stints:
-                result.append({
-                    "driver": drv,
-                    "total_laps": total_laps,
-                    "stops": stops,
-                    "stints": stints,
-                })
+                result.append(
+                    {
+                        "driver": drv,
+                        "total_laps": total_laps,
+                        "stops": stops,
+                        "stints": stints,
+                    }
+                )
 
         return sanitize_for_json(result)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise safe_http_error(logger, f"get_pit_stops({year}, {event}, {session})", e)
 
 
 @router.get("/api/race-control")
 def get_race_control(year: int = 2024, event: str = "Bahrain", session: str = "R"):
+    year = validate_year(year)
+    event = validate_event(event)
+    session = validate_session(session)
+
     try:
         sess = FastF1Service.get_session(year, event, session, with_messages=True)
         messages = _safe_attr(sess, "race_control_messages")
@@ -178,16 +210,22 @@ def get_race_control(year: int = 2024, event: str = "Bahrain", session: str = "R
             clock_str = _format_session_clock(row.get("Time"))
             display_time = f"Lap {lap_num}" if lap_num is not None else clock_str
 
-            records.append({
-                "time": display_time,
-                "clock": clock_str,
-                "lap": lap_num,
-                "lap_number": lap_num,
-                "category": ui_cat,
-                "message": msg_text,
-                "flag": str(row.get("Flag", "")) if pd.notna(row.get("Flag")) else None,
-                "driver_number": str(row.get("RacingNumber", "")) if pd.notna(row.get("RacingNumber")) else None,
-            })
+            records.append(
+                {
+                    "time": display_time,
+                    "clock": clock_str,
+                    "lap": lap_num,
+                    "lap_number": lap_num,
+                    "category": ui_cat,
+                    "message": msg_text,
+                    "flag": str(row.get("Flag", "")) if pd.notna(row.get("Flag")) else None,
+                    "driver_number": (
+                        str(row.get("RacingNumber", ""))
+                        if pd.notna(row.get("RacingNumber"))
+                        else None
+                    ),
+                }
+            )
         return sanitize_for_json(records)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise safe_http_error(logger, f"get_race_control({year}, {event}, {session})", e)
