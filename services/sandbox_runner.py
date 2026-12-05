@@ -9,7 +9,8 @@ import ast
 import json
 import logging
 import os
-import subprocess  # nosec B404 — isolated worker invoked with fixed argv & shell=False
+# Isolated worker invoked with fixed argv and shell=False
+import subprocess  # nosec B404
 import sys
 import tempfile
 from typing import Set, Tuple
@@ -227,7 +228,8 @@ def execute_sandboxed_pandas(
 
     try:
         df.to_pickle(tmp_pkl_path)
-        proc = subprocess.run(  # nosec B603 — fixed Python interpreter + internal script, shell=False
+        # Fixed Python interpreter + internal worker path, shell=False, scrubbed env
+        proc = subprocess.run(  # nosec B603
             [sys.executable, worker_path, tmp_pkl_path],
             input=code,
             text=True,

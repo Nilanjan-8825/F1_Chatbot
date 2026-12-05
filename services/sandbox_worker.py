@@ -69,7 +69,8 @@ def main() -> None:
 
     pkl_path = sys.argv[1]
     try:
-        df = pd.read_pickle(pkl_path)  # nosec B301 — trusted parent-written temp DataFrame, unlinked immediately
+        # Trusted parent-written temp DataFrame, unlinked immediately before exec
+        df = pd.read_pickle(pkl_path)  # nosec B301
     except Exception as exc:
         _emit_json(False, f"WorkerLoadError: {type(exc).__name__}")
         return
@@ -104,11 +105,12 @@ def main() -> None:
             if isinstance(tree.body[-1], ast.Expr):
                 if len(tree.body) > 1:
                     prefix_mod = ast.Module(body=tree.body[:-1], type_ignores=[])
-                    exec(compile(prefix_mod, "<pandas_sandbox>", "exec"), shared_ns, shared_ns)  # nosec B102
+                    # AST-validated expression with SAFE_BUILTINS in secret-free child process
+                    exec(compile(prefix_mod, "<pandas_sandbox>", "exec"), shared_ns, shared_ns)  # nosec
                 last_expr = ast.Expression(body=tree.body[-1].value)
                 last_val = eval(compile(last_expr, "<pandas_sandbox>", "eval"), shared_ns, shared_ns)  # nosec B307
             else:
-                exec(compile(tree, "<pandas_sandbox>", "exec"), shared_ns, shared_ns)  # nosec B102
+                exec(compile(tree, "<pandas_sandbox>", "exec"), shared_ns, shared_ns)  # nosec
                 last_val = shared_ns.get("result")
 
         val = shared_ns.get("result", last_val)

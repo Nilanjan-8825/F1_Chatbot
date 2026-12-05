@@ -35,7 +35,7 @@ jobs:
 
       - name: Install security scanners & production dependencies
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip setuptools wheel
           pip install bandit pip-audit -r requirements.prod.txt
 
       - name: Python Syntax & Import Verification
@@ -45,7 +45,7 @@ jobs:
         run: bandit -r main.py db.py security.py api services models -ll -ii
 
       - name: Dependency CVE Audit (pip-audit)
-        run: pip-audit -r requirements.prod.txt
+        run: pip-audit --skip-editable
 
   build-scan-deploy:
     name: Build, Scan Image & Deploy to Cloud Run

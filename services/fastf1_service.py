@@ -1,5 +1,6 @@
 import logging
 import os
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -7,11 +8,11 @@ from typing import Dict, Any, List, Tuple
 import fastf1
 
 _IS_CLOUD_RUN = bool(os.getenv("K_SERVICE"))
-FASTF1_CACHE_DIR = os.getenv(
-    "FASTF1_CACHE_DIR",
-    "/tmp/fastf1_cache" if _IS_CLOUD_RUN else "fastf1_cache",
+_DEFAULT_CACHE_DIR = (
+    os.path.join(tempfile.gettempdir(), "fastf1_cache") if _IS_CLOUD_RUN else "fastf1_cache"
 )
-os.makedirs(FASTF1_CACHE_DIR, exist_ok=True)
+FASTF1_CACHE_DIR = os.getenv("FASTF1_CACHE_DIR", _DEFAULT_CACHE_DIR)
+os.makedirs(FASTF1_CACHE_DIR, mode=0o700, exist_ok=True)
 fastf1.Cache.enable_cache(FASTF1_CACHE_DIR)
 
 logger = logging.getLogger("f1.fastf1")

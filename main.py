@@ -1,5 +1,6 @@
 import logging
 import os
+import tempfile
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,7 +25,8 @@ show_docs = (not IS_PRODUCTION) or enable_docs
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    os.makedirs(os.getenv("DATA_DIR", "/tmp/data" if IS_PRODUCTION else "data"), exist_ok=True)
+    default_data_dir = os.path.join(tempfile.gettempdir(), "f1_data") if IS_PRODUCTION else "data"
+    os.makedirs(os.getenv("DATA_DIR", default_data_dir), mode=0o700, exist_ok=True)
     logger.info(
         "F1 Race Dashboard API ready (env=%s, allowed_origins=%s)",
         "production" if IS_PRODUCTION else "development",
@@ -67,5 +69,6 @@ app.include_router(chat.router)
 if __name__ == "__main__":
     import uvicorn
 
+    host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=not IS_PRODUCTION)
+    uvicorn.run("main:app", host=host, port=port, reload=not IS_PRODUCTION)
