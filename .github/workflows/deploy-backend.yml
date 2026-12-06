@@ -143,7 +143,7 @@ jobs:
             env=prod
             managed-by=github-actions
 
-      - name: Post-Deploy /healthz Smoke Test
+      - name: Post-Deploy /api/health Smoke Test
         run: |
-          echo "Verifying Cloud Run readiness at ${{ steps.deploy.outputs.url }}/healthz"
-          curl --fail --silent --show-error --retry 5 --retry-delay 3 "${{ steps.deploy.outputs.url }}/healthz"
+          echo "Verifying Cloud Run readiness at ${{ steps.deploy.outputs.url }}/api/health"
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 "${{ steps.deploy.outputs.url }}/api/health"
