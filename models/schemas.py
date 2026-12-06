@@ -42,6 +42,7 @@ class SupervisorOutput(BaseModel):
     year: Optional[int] = None
     event: Optional[str] = None
     session_type: Optional[str] = None
+    standalone_question: Optional[str] = None
     next_node: Literal[
         "ScheduleWorker",
         "SeasonResultsWorker",

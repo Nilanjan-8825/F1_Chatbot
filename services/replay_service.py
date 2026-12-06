@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from services.fastf1_service import FastF1Service
+from services import openf1_service
 
 logger = logging.getLogger("f1.replay")
 
@@ -1124,8 +1125,8 @@ def get_replay_timeline(
     event: str,
     session_type: str = "R",
     progress_cb: Optional[Callable[[str, str], None]] = None,
-) -> ReplayTimeline:
-    """Get or build a cached ReplayTimeline for (year, event, session_type)."""
+):
+    """Get or build a cached ReplayTimeline (falling back transparently to OpenF1 on Cloud Run)."""
     cache_key = (int(year), str(event).strip(), str(session_type).strip().upper())
 
     with _cache_lock:
@@ -1133,17 +1134,29 @@ def get_replay_timeline(
             _timeline_cache.move_to_end(cache_key)
             return _timeline_cache[cache_key]
 
-    if progress_cb:
-        progress_cb("session", f"Loading FastF1 session & telemetry for {year} {event} ({session_type})...")
-    sess = FastF1Service.get_session(int(year), event, session_type, with_telemetry=True, with_messages=True)
-    timeline = ReplayTimeline(sess, int(year), event, session_type, progress_cb=progress_cb)
+    timeline: Any = None
+    try:
+        if progress_cb:
+            progress_cb("session", f"Loading session & telemetry for {year} {event} ({session_type})...")
+        sess = FastF1Service.get_session(int(year), event, session_type, with_telemetry=True, with_messages=True)
+        timeline = ReplayTimeline(sess, int(year), event, session_type, progress_cb=progress_cb)
+    except Exception as fastf1_exc:
+        logger.info(
+            "Using OpenF1 replay engine for %s %s [%s] (reason: %s)",
+            year,
+            event,
+            session_type,
+            fastf1_exc,
+        )
+        timeline = openf1_service.get_openf1_replay_timeline(
+            int(year), event, session_type, progress_cb=progress_cb
+        )
 
     with _cache_lock:
         _timeline_cache[cache_key] = timeline
         _timeline_cache.move_to_end(cache_key)
         while len(_timeline_cache) > _MAX_CACHE_ITEMS:
             _timeline_cache.popitem(last=False)
-        # Also populate track_shape cache for instant /track responses
         _track_shape_cache[cache_key] = timeline.track_shape
         _track_shape_cache.move_to_end(cache_key)
         while len(_track_shape_cache) > _MAX_CACHE_ITEMS * 2:
@@ -1173,9 +1186,13 @@ def get_track_shape(year: int, event: str, session_type: str = "R") -> Dict[str,
             _track_shape_cache.move_to_end(cache_key)
             return _track_shape_cache[cache_key]
 
-    sess = FastF1Service.get_session(int(year), event, session_type, with_telemetry=True)
-    track_dict, _ = _extract_track_and_transform(sess, event)
-    sanitized = sanitize_for_json(track_dict)
+    try:
+        sess = FastF1Service.get_session(int(year), event, session_type, with_telemetry=True)
+        track_dict, _ = _extract_track_and_transform(sess, event)
+        sanitized = sanitize_for_json(track_dict)
+    except Exception:
+        tl = openf1_service.get_openf1_replay_timeline(int(year), event, session_type)
+        sanitized = sanitize_for_json(tl.track_shape)
 
     with _cache_lock:
         _track_shape_cache[cache_key] = sanitized
@@ -1212,10 +1229,21 @@ def get_race_replay_data(year: int, event: str, session_type: str = "R") -> Dict
             _replay_data_cache.move_to_end(cache_key)
             return _replay_data_cache[cache_key]
 
-    sess = FastF1Service.get_session(int(year), event, session_type, with_messages=True)
-    all_laps = sess.laps
-    if all_laps is None or all_laps.empty:
-        raise ValueError(f"No lap data available for {year} {event} {session_type}")
+    try:
+        sess = FastF1Service.get_session(int(year), event, session_type, with_messages=True)
+        all_laps = sess.laps
+        if all_laps is None or all_laps.empty:
+            raise ValueError(f"No lap data available for {year} {event} {session_type}")
+    except Exception:
+        payload = sanitize_for_json(
+            openf1_service.get_openf1_race_replay_data(int(year), event, session_type)
+        )
+        with _cache_lock:
+            _replay_data_cache[cache_key] = payload
+            _replay_data_cache.move_to_end(cache_key)
+            while len(_replay_data_cache) > _MAX_CACHE_ITEMS:
+                _replay_data_cache.popitem(last=False)
+        return payload
 
     total_laps = int(float(all_laps["LapNumber"].dropna().max()))
     drivers = get_driver_info(sess)

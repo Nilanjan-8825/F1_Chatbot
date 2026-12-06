@@ -1,6 +1,7 @@
 import gc
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -9,6 +10,11 @@ from typing import Dict, Any, List, Tuple
 import fastf1
 
 _IS_CLOUD_RUN = bool(os.getenv("K_SERVICE"))
+_TRY_CLOUD_LIVETIMING = os.getenv("FASTF1_TRY_CLOUD_LIVETIMING", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 _DEFAULT_CACHE_DIR = (
     os.path.join(tempfile.gettempdir(), "fastf1_cache") if _IS_CLOUD_RUN else "fastf1_cache"
 )
@@ -17,6 +23,23 @@ os.makedirs(FASTF1_CACHE_DIR, mode=0o700, exist_ok=True)
 fastf1.Cache.enable_cache(FASTF1_CACHE_DIR)
 
 logger = logging.getLogger("f1.fastf1")
+
+_EVENT_TYPO_FIXES: Tuple[Tuple[str, str], ...] = (
+    (r"\babu\s+dabhi\b", "Abu Dhabi"),
+    (r"\bsao\s+paolo\b", "São Paulo"),
+    (r"\bazerbajian\b", "Azerbaijan"),
+)
+
+
+def normalize_event_name(event: str) -> str:
+    cleaned = str(event or "").strip()
+    for pat, repl in _EVENT_TYPO_FIXES:
+        cleaned = re.sub(pat, repl, cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+class FastF1LiveTimingUnavailableError(RuntimeError):
+    """Raised when `livetiming.formula1.com` streams are blocked on cloud hosts so callers fall back to OpenF1."""
 
 
 class FastF1Service:
@@ -39,10 +62,20 @@ class FastF1Service:
     )
 
     _session_cache: "OrderedDict[Tuple[int, str, str], Dict[str, Any]]" = OrderedDict()
+    _results_cache: "OrderedDict[Tuple[int, str, str], Any]" = OrderedDict()
     _schedule_cache: Dict[int, Any] = {}
+    _livetiming_blocked_until: float = 0.0
     _meta_lock = threading.Lock()
     # Global FastF1 I/O lock protecting FastF1's shared SQLite CachedSession & pickle cache
     _fastf1_io_lock = threading.Lock()
+
+    @staticmethod
+    def has_loaded_laps(sess: Any) -> bool:
+        try:
+            laps = sess.laps
+            return laps is not None and not laps.empty
+        except Exception:
+            return False
 
     @classmethod
     def _enforce_cache_disk_budget(cls) -> None:
@@ -100,7 +133,8 @@ class FastF1Service:
         with_weather: bool = False,
         with_messages: bool = False,
     ):
-        norm_key = (int(year), str(event).strip(), str(session).strip().upper())
+        event = normalize_event_name(event)
+        norm_key = (int(year), event, str(session).strip().upper())
 
         with cls._meta_lock:
             entry = cls._session_cache.get(norm_key)
@@ -108,12 +142,24 @@ class FastF1Service:
                 cls._session_cache.move_to_end(norm_key)
                 return entry["session"]
 
+        # Fast-path on Cloud Run: `livetiming.formula1.com` blocks GCP datacenter ASNs with HTTP 403,
+        # which otherwise wastes ~5.4s per session retrying 7 streams. Skip straight to OpenF1 unless
+        # `FASTF1_TRY_CLOUD_LIVETIMING=true` is explicitly enabled.
+        if _IS_CLOUD_RUN and (not _TRY_CLOUD_LIVETIMING or time.monotonic() < cls._livetiming_blocked_until):
+            raise FastF1LiveTimingUnavailableError(
+                f"FastF1 live-timing bypassed on Cloud Run for {year} {event} [{norm_key[2]}]; using OpenF1."
+            )
+
         with cls._fastf1_io_lock:
             with cls._meta_lock:
                 entry = cls._session_cache.get(norm_key)
                 if entry is not None and (not with_telemetry or entry["telemetry"]):
                     cls._session_cache.move_to_end(norm_key)
                     return entry["session"]
+                if _IS_CLOUD_RUN and time.monotonic() < cls._livetiming_blocked_until:
+                    raise FastF1LiveTimingUnavailableError(
+                        f"FastF1 live-timing circuit-open on Cloud Run for {year} {event} [{norm_key[2]}]."
+                    )
                 # Free prior non-telemetry session entry before loading heavy telemetry
                 if entry is not None and with_telemetry and not entry["telemetry"]:
                     cls._session_cache.pop(norm_key, None)
@@ -131,7 +177,8 @@ class FastF1Service:
 
             last_err = None
             sess = None
-            for attempt in (1, 2):
+            attempts = (1,) if _IS_CLOUD_RUN else (1, 2)
+            for attempt in attempts:
                 try:
                     sess = fastf1.get_session(int(year), event, session)
                     sess.load(
@@ -152,11 +199,24 @@ class FastF1Service:
                         norm_key[2],
                         exc,
                     )
-                    if attempt == 1:
+                    if attempt == 1 and len(attempts) > 1:
                         time.sleep(0.8)
 
             if last_err is not None or sess is None:
                 raise last_err or RuntimeError("Failed to load FastF1 session.")
+
+            if not cls.has_loaded_laps(sess):
+                if _IS_CLOUD_RUN:
+                    cls._livetiming_blocked_until = time.monotonic() + 1800.0
+                    logger.warning(
+                        "FastF1 live-timing streams unavailable on Cloud Run for %s %s [%s]; tripping 30m OpenF1 circuit breaker.",
+                        year,
+                        event,
+                        norm_key[2],
+                    )
+                raise FastF1LiveTimingUnavailableError(
+                    f"FastF1 lap streams did not load for {year} {event} [{norm_key[2]}]."
+                )
 
             elapsed = time.perf_counter() - t0
             logger.info(
@@ -178,6 +238,44 @@ class FastF1Service:
 
             cls._enforce_cache_disk_budget()
             return sess
+
+    @classmethod
+    def get_ergast_results(cls, year: int, event: str, session: str):
+        """
+        Load ONLY official Ergast/Jolpica session classification (`laps=False, telemetry=False`).
+        Completes in ~0.2s on Cloud Run because `api.jolpi.ca` does not block cloud IPs.
+        """
+        event = normalize_event_name(event)
+        norm_key = (int(year), event, str(session).strip().upper())
+
+        with cls._meta_lock:
+            if norm_key in cls._session_cache:
+                cached_sess = cls._session_cache[norm_key]["session"]
+                try:
+                    if cached_sess.results is not None and not cached_sess.results.empty:
+                        return cached_sess.results
+                except Exception:
+                    pass
+            if norm_key in cls._results_cache:
+                cls._results_cache.move_to_end(norm_key)
+                return cls._results_cache[norm_key]
+
+        with cls._fastf1_io_lock:
+            with cls._meta_lock:
+                if norm_key in cls._results_cache:
+                    cls._results_cache.move_to_end(norm_key)
+                    return cls._results_cache[norm_key]
+
+            sess = fastf1.get_session(int(year), event, session)
+            sess.load(laps=False, telemetry=False, weather=False, messages=False)
+            results = getattr(sess, "results", None)
+            if results is not None and not results.empty:
+                with cls._meta_lock:
+                    cls._results_cache[norm_key] = results
+                    cls._results_cache.move_to_end(norm_key)
+                    while len(cls._results_cache) > 16:
+                        cls._results_cache.popitem(last=False)
+            return results
 
     @classmethod
     def get_schedule(cls, year: int):

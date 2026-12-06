@@ -3,6 +3,7 @@ import requests
 import pandas as pd
 from fastapi import APIRouter
 from services.fastf1_service import FastF1Service
+from services import openf1_service
 from services.replay_service import _clean_color, _clean_str, _safe_attr
 from security import (
     safe_http_error,
@@ -116,43 +117,49 @@ def get_drivers(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     session = validate_session(session)
 
     try:
-        sess = FastF1Service.get_session(year, event, session)
-        results = _safe_attr(sess, "results")
         drivers = []
-        seen = set()
+        try:
+            sess = FastF1Service.get_session(year, event, session)
+            results = _safe_attr(sess, "results")
+            seen = set()
 
-        if results is not None and not results.empty:
-            for _, row in results.iterrows():
-                abbr = _clean_str(row.get("Abbreviation"))
-                if not abbr or abbr in seen:
-                    continue
-                seen.add(abbr)
-                full_name = _clean_str(row.get("FullName"), abbr)
-                team_name = _clean_str(row.get("TeamName"))
-                num_raw = _clean_str(row.get("DriverNumber"))
-                num = int(float(num_raw)) if num_raw and num_raw.replace(".", "", 1).isdigit() else None
-                headshot = _clean_str(row.get("HeadshotUrl"))
-                if headshot and ".transform/1col/" in headshot:
-                    headshot = headshot.replace(".transform/1col/", ".transform/2col/")
-
-                drivers.append(
-                    {
-                        "abbreviation": abbr,
-                        "full_name": full_name,
-                        "number": num,
-                        "team": team_name,
-                        "team_color": _clean_color(row.get("TeamColor"), team_name),
-                        "headshot_url": headshot,
-                    }
-                )
-
-        laps = _safe_attr(sess, "laps")
-        if not drivers and laps is not None and not laps.empty:
-            for drv in laps["Driver"].dropna().unique():
-                abbr = str(drv).strip()
-                if abbr and abbr not in seen:
+            if results is not None and not results.empty:
+                for _, row in results.iterrows():
+                    abbr = _clean_str(row.get("Abbreviation"))
+                    if not abbr or abbr in seen:
+                        continue
                     seen.add(abbr)
-                    drivers.append({"abbreviation": abbr, "full_name": abbr})
+                    full_name = _clean_str(row.get("FullName"), abbr)
+                    team_name = _clean_str(row.get("TeamName"))
+                    num_raw = _clean_str(row.get("DriverNumber"))
+                    num = int(float(num_raw)) if num_raw and num_raw.replace(".", "", 1).isdigit() else None
+                    headshot = _clean_str(row.get("HeadshotUrl"))
+                    if headshot and ".transform/1col/" in headshot:
+                        headshot = headshot.replace(".transform/1col/", ".transform/2col/")
+
+                    drivers.append(
+                        {
+                            "abbreviation": abbr,
+                            "full_name": full_name,
+                            "number": num,
+                            "team": team_name,
+                            "team_color": _clean_color(row.get("TeamColor"), team_name),
+                            "headshot_url": headshot,
+                        }
+                    )
+
+            laps = _safe_attr(sess, "laps")
+            if not drivers and laps is not None and not laps.empty:
+                for drv in laps["Driver"].dropna().unique():
+                    abbr = str(drv).strip()
+                    if abbr and abbr not in seen:
+                        seen.add(abbr)
+                        drivers.append({"abbreviation": abbr, "full_name": abbr})
+        except Exception:
+            drivers = []
+
+        if not drivers:
+            drivers = openf1_service.get_drivers_list(year, event, session)
 
         return drivers
     except Exception as e:
@@ -166,12 +173,20 @@ def get_laps(year: int = 2024, event: str = "Bahrain", session: str = "R"):
     session = validate_session(session)
 
     try:
-        sess = FastF1Service.get_session(year, event, session)
-        total_laps = (
-            int(sess.laps["LapNumber"].dropna().max())
-            if (sess.laps is not None and not sess.laps.empty)
-            else 0
-        )
+        total_laps = 0
+        try:
+            sess = FastF1Service.get_session(year, event, session)
+            total_laps = (
+                int(sess.laps["LapNumber"].dropna().max())
+                if (sess.laps is not None and not sess.laps.empty)
+                else 0
+            )
+        except Exception:
+            total_laps = 0
+
+        if total_laps <= 0:
+            total_laps = openf1_service.get_total_laps(year, event, session)
+
         return {"total_laps": total_laps}
     except Exception as e:
         raise safe_http_error(logger, f"get_laps({year}, {event}, {session})", e)
