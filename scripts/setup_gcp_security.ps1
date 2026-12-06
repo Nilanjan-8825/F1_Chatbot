@@ -22,7 +22,7 @@ param(
     [string]$GitHubOwner = "Nilanjan-8825",
     [string]$BackendRepo = "F1_Chatbot",
     [string]$FrontendRepo = "F1_Project_UI",
-    [string]$Region = "us-central1"
+    [string]$Region = "asia-south1"
 )
 
 # Keep Continue for native stderr streams in Windows PowerShell 5.1 (gcloud writes progress to stderr)
@@ -102,12 +102,30 @@ Invoke-GcloudChecked "Enable GCP APIs" {
 Write-Host "==> [3/8] Configuring Firestore Native DB ($0 Free Tier) + 30-Day Auto-TTL Policy..." -ForegroundColor Cyan
 $existingDbs = (gcloud firestore databases list --project=$ProjectId --format="value(name)" --quiet 2>$null | Out-String)
 if ($existingDbs -notmatch "\(default\)") {
-    Invoke-GcloudChecked "Create Firestore Native database" {
-        gcloud firestore databases create `
+    # After a database is deleted, GCP reserves the '(default)' ID for a few minutes. Auto-retry.
+    $dbCreated = $false
+    for ($attempt = 1; $attempt -le 8; $attempt++) {
+        $createOut = (gcloud firestore databases create `
             --location=$Region `
             --type=firestore-native `
             --project=$ProjectId `
-            --quiet
+            --quiet 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 0) {
+            $dbCreated = $true
+            Write-Host "    Firestore (default) database created in $Region." -ForegroundColor Green
+            break
+        }
+        if ($createOut -match "not available|retry in") {
+            Write-Host "    Database ID still reserved after recent deletion (attempt $attempt/8). Waiting 60s..." -ForegroundColor Yellow
+            Start-Sleep -Seconds 60
+            continue
+        }
+        Write-Host $createOut
+        break
+    }
+    if (-not $dbCreated) {
+        Write-Error "Create Firestore Native database failed. Re-run this script in a few minutes."
+        exit 1
     }
 } else {
     Write-Host "    Firestore (default) database already exists."

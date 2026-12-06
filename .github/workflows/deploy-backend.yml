@@ -100,6 +100,15 @@ jobs:
       - name: Push Verified Image to Artifact Registry
         run: docker push "${IMAGE_URI}"
 
+      - name: Format ALLOWED_ORIGINS without commas for gcloud env parser
+        id: prep
+        env:
+          RAW_ORIGINS: ${{ vars.ALLOWED_ORIGINS }}
+        run: |
+          SAFE_ORIGINS=$(python3 -c 'import os, re; urls = re.findall(r"https?://[^\s,;|\)\]\"]+", os.environ.get("RAW_ORIGINS", "")); print(";".join(dict.fromkeys(u.rstrip("/") for u in urls)))')
+          echo "Normalized ALLOWED_ORIGINS=${SAFE_ORIGINS}"
+          echo "safe_origins=${SAFE_ORIGINS}" >> "$GITHUB_OUTPUT"
+
       - name: Deploy to Cloud Run (Scale-to-Zero + Hard Instance Cap)
         id: deploy
         uses: google-github-actions/deploy-cloudrun@v2
@@ -107,8 +116,8 @@ jobs:
           service: f1-backend
           region: ${{ vars.GCP_REGION }}
           image: ${{ env.IMAGE_URI }}
-          service_account: ${{ vars.RUNTIME_SERVICE_ACCOUNT }}
           flags: >-
+            --service-account=${{ vars.RUNTIME_SERVICE_ACCOUNT }}
             --allow-unauthenticated
             --min-instances=0
             --max-instances=2
@@ -123,7 +132,7 @@ jobs:
             ENV=production
             DB_BACKEND=firestore
             GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }}
-            ALLOWED_ORIGINS="${{ vars.ALLOWED_ORIGINS }}"
+            ALLOWED_ORIGINS=${{ steps.prep.outputs.safe_origins }}
             RATE_LIMIT_API_PER_MIN=90
             RATE_LIMIT_CHAT_PER_MIN=8
             RATE_LIMIT_CHAT_PER_HOUR=40
