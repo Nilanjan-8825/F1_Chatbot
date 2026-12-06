@@ -9,12 +9,14 @@ from services import replay_service
 from security import (
     MAX_WS_DURATION_SECONDS,
     MAX_WS_MESSAGE_BYTES,
+    REQUIRE_AUTH,
     get_client_fingerprint,
     is_origin_allowed,
     safe_http_error,
     validate_event,
     validate_session,
     validate_year,
+    verify_firebase_user_token,
     ws_concurrency,
 )
 
@@ -107,9 +109,48 @@ async def replay_stream(
 
     await websocket.accept()
     connected_at = time.monotonic()
-    logger.info("Replay WS connected: %s %s [%s] (client=%s)", year, event, actual_session, client_fp[:8])
 
     try:
+        # 4. Enforce first-message Firebase JWT handshake before touching FastF1 (never leaks token in URL)
+        if REQUIRE_AUTH:
+            try:
+                raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=8.0)
+                auth_msg = json.loads(raw_auth) if len(raw_auth) <= 4096 else {}
+            except Exception:
+                await _ws_send_safe(
+                    websocket,
+                    {"type": "error", "code": "AUTH_REQUIRED", "message": "Authentication handshake timed out."},
+                )
+                await websocket.close(code=1008)
+                return
+
+            if not isinstance(auth_msg, dict) or auth_msg.get("action") != "auth":
+                await _ws_send_safe(
+                    websocket,
+                    {"type": "error", "code": "AUTH_REQUIRED", "message": "Authentication required."},
+                )
+                await websocket.close(code=1008)
+                return
+
+            try:
+                ws_user = verify_firebase_user_token(auth_msg.get("token", ""), client_fp=client_fp)
+                logger.info(
+                    "Replay WS authenticated: %s %s [%s] (user=%s)",
+                    year,
+                    event,
+                    actual_session,
+                    ws_user["email"],
+                )
+            except HTTPException as auth_exc:
+                await _ws_send_safe(
+                    websocket,
+                    {"type": "error", "code": "AUTH_DENIED", "message": auth_exc.detail},
+                )
+                await websocket.close(code=1008)
+                return
+        else:
+            logger.info("Replay WS connected: %s %s [%s] (client=%s)", year, event, actual_session, client_fp[:8])
+
         loop = asyncio.get_running_loop()
         progress_queue: asyncio.Queue = asyncio.Queue()
 
@@ -216,6 +257,8 @@ async def replay_stream(
                         continue
 
                     action = str(cmd.get("action") or cmd.get("type") or "").lower()
+                    if action == "auth":
+                        continue
                     if action == "play":
                         if state["cursor"] >= timeline.num_frames - 1:
                             state["cursor"] = 0.0

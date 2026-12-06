@@ -131,9 +131,16 @@ if ($existingDbs -notmatch "\(default\)") {
     Write-Host "    Firestore (default) database already exists."
 }
 
-# Enable automatic 30-day TTL deletion on `messages.expires_at` (non-blocking async operation)
+# Enable automatic TTL deletion on `messages.expires_at` (30d) and `usage_quotas.expires_at` (7d)
 gcloud firestore fields ttls update expires_at `
     --collection-group=messages `
+    --enable-ttl `
+    --async `
+    --project=$ProjectId `
+    --quiet
+
+gcloud firestore fields ttls update expires_at `
+    --collection-group=usage_quotas `
     --enable-ttl `
     --async `
     --project=$ProjectId `

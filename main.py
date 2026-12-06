@@ -2,17 +2,23 @@ import logging
 import os
 import tempfile
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from api.routers import core, telemetry, strategy, replay, chat
-from security import IS_PRODUCTION, SecurityMiddleware, get_allowed_origins
+import db
+from security import (
+    IS_PRODUCTION,
+    REQUIRE_AUTH,
+    SecurityMiddleware,
+    get_allowed_origins,
+    get_local_dev_user,
+)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     datefmt="%H:%M:%S",
 )
-# Keep third-party HTTP/FastF1 logs concise so app logs stay readable & Cloud Logging stays free
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("urllib3").setLevel(logging.WARNING)
 logging.getLogger("fastf1").setLevel(logging.WARNING)
@@ -28,16 +34,17 @@ async def lifespan(_app: FastAPI):
     default_data_dir = os.path.join(tempfile.gettempdir(), "f1_data") if IS_PRODUCTION else "data"
     os.makedirs(os.getenv("DATA_DIR", default_data_dir), mode=0o700, exist_ok=True)
     logger.info(
-        "F1 Race Dashboard API ready (env=%s, allowed_origins=%s)",
+        "F1 Race Dashboard API ready (env=%s, require_auth=%s, allowed_origins=%s)",
         "production" if IS_PRODUCTION else "development",
+        REQUIRE_AUTH,
         get_allowed_origins(),
     )
     yield
 
 
 app = FastAPI(
-    title="F1 Race Dashboard API",
-    version="2.1",
+    title="F1 Race Dashboard & Velocity API",
+    version="2.2",
     lifespan=lifespan,
     docs_url="/docs" if show_docs else None,
     redoc_url="/redoc" if show_docs else None,
@@ -50,7 +57,7 @@ app.add_middleware(
     allow_origins=get_allowed_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Accept"],
+    allow_headers=["Content-Type", "Accept", "Authorization"],
     max_age=3600,
 )
 
@@ -59,6 +66,24 @@ app.add_middleware(
 @app.get("/healthz", include_in_schema=False)
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/api/auth/me")
+def get_authenticated_profile(request: Request):
+    """Return verified Google user profile and remaining daily Velocity AI quota."""
+    user = getattr(request.state, "user", None) or get_local_dev_user()
+    used_today = db.get_daily_chat_usage(user["email"])
+    limit = int(user["chat_daily_limit"])
+    return {
+        "authenticated": True,
+        "auth_required": REQUIRE_AUTH,
+        "email": user["email"],
+        "name": user["name"],
+        "picture": user["picture"],
+        "chat_used_today": used_today,
+        "chat_daily_limit": limit,
+        "chat_remaining_today": max(0, limit - used_today),
+    }
 
 
 app.include_router(core.router)

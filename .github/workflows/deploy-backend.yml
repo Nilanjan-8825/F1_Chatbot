@@ -100,14 +100,21 @@ jobs:
       - name: Push Verified Image to Artifact Registry
         run: docker push "${IMAGE_URI}"
 
-      - name: Format ALLOWED_ORIGINS without commas for gcloud env parser
+      - name: Format ALLOWED_ORIGINS and ALLOWED_EMAILS without commas for gcloud env parser
         id: prep
         env:
           RAW_ORIGINS: ${{ vars.ALLOWED_ORIGINS }}
+          RAW_EMAILS: ${{ vars.ALLOWED_EMAILS }}
+          RAW_QUOTA: ${{ vars.USER_CHAT_DAILY_QUOTA }}
         run: |
           SAFE_ORIGINS=$(python3 -c 'import os, re; urls = re.findall(r"https?://[^\s,;|\)\]\"]+", os.environ.get("RAW_ORIGINS", "")); print(";".join(dict.fromkeys(u.rstrip("/") for u in urls)))')
+          SAFE_EMAILS=$(python3 -c 'import os, re; items = [p.strip() for p in re.split(r"[,\s;|]+", os.environ.get("RAW_EMAILS", "")) if "@" in p]; print(";".join(dict.fromkeys(items)))')
+          SAFE_QUOTA=$(python3 -c 'import os; q = os.environ.get("RAW_QUOTA", "").strip(); print(q if q.isdigit() and int(q) > 0 else "25")')
           echo "Normalized ALLOWED_ORIGINS=${SAFE_ORIGINS}"
+          echo "Configured ALLOWED_EMAILS count=$(echo "${SAFE_EMAILS}" | tr ';' '\n' | grep -c '@' || true), default_quota=${SAFE_QUOTA}"
           echo "safe_origins=${SAFE_ORIGINS}" >> "$GITHUB_OUTPUT"
+          echo "safe_emails=${SAFE_EMAILS}" >> "$GITHUB_OUTPUT"
+          echo "safe_quota=${SAFE_QUOTA}" >> "$GITHUB_OUTPUT"
 
       - name: Deploy to Cloud Run (Scale-to-Zero + Hard Instance Cap)
         id: deploy
@@ -121,19 +128,22 @@ jobs:
             --allow-unauthenticated
             --min-instances=0
             --max-instances=2
-            --cpu=1
-            --memory=2Gi
-            --concurrency=25
+            --cpu=2
+            --memory=4Gi
+            --concurrency=20
             --cpu-throttling
             --timeout=1200
           secrets: |-
             GEMINI_API_KEY=GEMINI_API_KEY:latest
           env_vars: |-
             ENV=production
+            REQUIRE_AUTH=true
             DB_BACKEND=firestore
             GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }}
             ALLOWED_ORIGINS=${{ steps.prep.outputs.safe_origins }}
-            RATE_LIMIT_API_PER_MIN=90
+            ALLOWED_EMAILS=${{ steps.prep.outputs.safe_emails }}
+            USER_CHAT_DAILY_QUOTA=${{ steps.prep.outputs.safe_quota }}
+            RATE_LIMIT_API_PER_MIN=120
             RATE_LIMIT_CHAT_PER_MIN=8
             RATE_LIMIT_CHAT_PER_HOUR=40
             GLOBAL_CHAT_DAILY_LIMIT=500

@@ -34,6 +34,8 @@ class ChatResponse(BaseModel):
     visual_data: Optional[VisualData] = None
     needs_clarification: bool = False
     clarification_question: Optional[str] = None
+    quota_remaining: Optional[int] = None
+    quota_limit: Optional[int] = None
 
 
 class SupervisorOutput(BaseModel):

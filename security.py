@@ -1,12 +1,15 @@
 """
-Centralized API Security, Rate Limiting, Input Validation & Caching Utilities.
+Centralized API Security, Firebase Google Auth, Email Allowlist, Rate Limiting & Validation.
 
-Designed for serverless Cloud Run deployment:
+Security layers enforced:
+- Cryptographic RS256 Firebase ID Token verification (`google.oauth2.id_token`)
+- Fail-closed `ALLOWED_EMAILS` allowlist with optional per-email daily Velocity AI quotas
+  (e.g., `owner@gmail.com:100;friend@gmail.com:20`)
+- First-message WebSocket authentication (prevents JWT leakage in URL query logs)
 - Privacy-preserving hashed client IP fingerprinting (never logs or stores raw IPs)
-- Multi-tier sliding-window rate limiting + daily Gemini budget circuit breaker
-- Active concurrency caps for LLM streams and Replay WebSockets
-- Strict Formula 1 domain input validation
-- HTTP security headers, request body size cap, and internal error masking
+- Multi-tier sliding-window rate limiting + daily global Gemini budget circuit breaker
+- Active concurrency caps for Velocity LLM streams and Replay WebSockets
+- Strict Formula 1 domain input validation, HTTP security headers & error masking
 """
 
 import collections
@@ -21,7 +24,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from fastapi import HTTPException, Request, WebSocket
+from fastapi import HTTPException, Request
+from google.auth.transport import requests as google_auth_requests
+from google.oauth2 import id_token as google_id_token
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -31,24 +36,36 @@ IS_PRODUCTION: bool = (
     bool(os.getenv("K_SERVICE"))
     or os.getenv("ENV", "development").strip().lower() == "production"
 )
+REQUIRE_AUTH: bool = (
+    IS_PRODUCTION
+    or os.getenv("REQUIRE_AUTH", "false").strip().lower() in ("1", "true", "yes")
+)
 TRUST_PROXY_HEADERS: bool = (
     bool(os.getenv("K_SERVICE"))
     or os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in ("1", "true", "yes")
 )
+GCP_PROJECT_ID: str = (
+    os.getenv("GCP_PROJECT_ID")
+    or os.getenv("GOOGLE_CLOUD_PROJECT")
+    or "gen-lang-client-0191681049"
+).strip()
 
 # Configurable security & cost-protection thresholds
 MAX_REQUEST_BODY_BYTES: int = int(os.getenv("MAX_REQUEST_BODY_BYTES", "65536"))  # 64 KB
-RATE_LIMIT_API_PER_MIN: int = int(os.getenv("RATE_LIMIT_API_PER_MIN", "90"))
+RATE_LIMIT_API_PER_MIN: int = int(os.getenv("RATE_LIMIT_API_PER_MIN", "120"))
 RATE_LIMIT_CHAT_PER_MIN: int = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "8"))
 RATE_LIMIT_CHAT_PER_HOUR: int = int(os.getenv("RATE_LIMIT_CHAT_PER_HOUR", "40"))
 GLOBAL_CHAT_DAILY_LIMIT: int = int(os.getenv("GLOBAL_CHAT_DAILY_LIMIT", "500"))
+
+DEFAULT_USER_CHAT_DAILY_QUOTA: int = int(os.getenv("USER_CHAT_DAILY_QUOTA", "25"))
+DEFAULT_USER_API_DAILY_QUOTA: int = int(os.getenv("USER_API_DAILY_QUOTA", "800"))
 
 MAX_CONCURRENT_CHAT_PER_IP: int = int(os.getenv("MAX_CONCURRENT_CHAT_PER_IP", "2"))
 MAX_CONCURRENT_CHAT_GLOBAL: int = int(os.getenv("MAX_CONCURRENT_CHAT_GLOBAL", "12"))
 MAX_WS_PER_IP: int = int(os.getenv("MAX_WS_PER_IP", "3"))
 MAX_WS_GLOBAL: int = int(os.getenv("MAX_WS_GLOBAL", "30"))
 MAX_WS_DURATION_SECONDS: float = float(os.getenv("MAX_WS_DURATION_SECONDS", "1200"))  # 20 min
-MAX_WS_MESSAGE_BYTES: int = 256
+MAX_WS_MESSAGE_BYTES: int = 2048
 
 MIN_F1_YEAR = 2018
 MAX_F1_YEAR = 2026
@@ -68,12 +85,16 @@ VALID_SESSIONS = {
     "SPRINT SHOOTOUT",
 }
 
-_EVENT_SAFE_RE = re.compile(r"^[\w\s\-'.,()À-ÿ]{1,80}$", re.UNICODE)
+_EVENT_SAFE_RE = re.compile(r"^[\w\s\-'’.,()&À-ÿ]{1,120}$", re.UNICODE)
 _DRIVER_CODE_RE = re.compile(r"^[A-Za-z0-9]{2,4}$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # Ephemeral per-boot random salt so visitor IP addresses are never stored in memory
 _PROCESS_IP_SALT = secrets.token_hex(16)
+
+# Thread-safe Google public certificate fetcher for Firebase RS256 JWT verification
+_token_verify_lock = threading.Lock()
+_google_cert_request = google_auth_requests.Request()
 
 
 def get_allowed_origins() -> List[str]:
@@ -87,12 +108,45 @@ def get_allowed_origins() -> List[str]:
     ]
 
 
+def get_allowed_emails_quota_map() -> Dict[str, int]:
+    """
+    Parse `ALLOWED_EMAILS` into `{email_lower: daily_chat_quota}`.
+
+    Supports both plain emails (`alice@gmail.com`) and custom per-email daily
+    Velocity AI quotas (`owner@gmail.com:100;guest@gmail.com:15`).
+    """
+    raw = os.getenv("ALLOWED_EMAILS", "").strip().strip('"').strip("'")
+    quota_map: Dict[str, int] = {}
+    if not raw:
+        return quota_map
+
+    for item in re.split(r"[,\s;|]+", raw):
+        token = item.strip()
+        if not token or "@" not in token:
+            continue
+        if ":" in token:
+            email_part, quota_part = token.rsplit(":", 1)
+            email_clean = email_part.strip().lower()
+            quota_val = (
+                int(quota_part.strip())
+                if quota_part.strip().isdigit() and int(quota_part.strip()) > 0
+                else DEFAULT_USER_CHAT_DAILY_QUOTA
+            )
+        else:
+            email_clean = token.lower()
+            quota_val = DEFAULT_USER_CHAT_DAILY_QUOTA
+
+        if "@" in email_clean:
+            quota_map[email_clean] = quota_val
+
+    return quota_map
+
+
 def is_origin_allowed(origin: Optional[str]) -> bool:
     allowed = get_allowed_origins()
     if "*" in allowed and not IS_PRODUCTION:
         return True
     if not origin:
-        # Allow non-browser local dev tools only outside production
         return not IS_PRODUCTION
     clean_origin = origin.strip().rstrip("/")
     return clean_origin in allowed
@@ -102,7 +156,6 @@ def _extract_raw_ip(headers: Any, client_obj: Any) -> str:
     if TRUST_PROXY_HEADERS:
         xff = headers.get("x-forwarded-for", "")
         if xff:
-            # On Google Cloud Run (GFE), the load balancer appends the true client IP last
             parts = [p.strip() for p in xff.split(",") if p.strip()]
             if parts:
                 return parts[-1]
@@ -115,7 +168,9 @@ def get_client_fingerprint(req_or_ws: Any) -> str:
     """Return an anonymized SHA-256 fingerprint of the client IP (GDPR/DPDP safe)."""
     raw_ip = _extract_raw_ip(req_or_ws.headers, getattr(req_or_ws, "client", None))
     day_bucket = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    digest = hashlib.sha256(f"{_PROCESS_IP_SALT}:{day_bucket}:{raw_ip}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(
+        f"{_PROCESS_IP_SALT}:{day_bucket}:{raw_ip}".encode("utf-8")
+    ).hexdigest()
     return digest[:16]
 
 
@@ -132,10 +187,7 @@ class SlidingWindowLimiter:
         cutoff = now - window_seconds
         with self._lock:
             if key not in self._buckets and len(self._buckets) >= self._max_keys:
-                # Evict stale buckets first
-                stale = [
-                    k for k, dq in self._buckets.items() if not dq or dq[-1] < cutoff
-                ]
+                stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] < cutoff]
                 for k in stale[:1024]:
                     self._buckets.pop(k, None)
                 if len(self._buckets) >= self._max_keys:
@@ -155,7 +207,7 @@ class SlidingWindowLimiter:
 
 
 class ConcurrencyGate:
-    """Thread-safe counter capping simultaneous long-lived streams per IP and globally."""
+    """Thread-safe counter capping simultaneous long-lived streams per key and globally."""
 
     def __init__(self, max_per_key: int, max_global: int) -> None:
         self._lock = threading.Lock()
@@ -183,53 +235,8 @@ class ConcurrencyGate:
             self._global_count = max(0, self._global_count - 1)
 
 
-api_limiter = SlidingWindowLimiter()
-chat_min_limiter = SlidingWindowLimiter()
-chat_hour_limiter = SlidingWindowLimiter()
-chat_daily_global_limiter = SlidingWindowLimiter(max_tracked_keys=8)
-
-chat_concurrency = ConcurrencyGate(MAX_CONCURRENT_CHAT_PER_IP, MAX_CONCURRENT_CHAT_GLOBAL)
-ws_concurrency = ConcurrencyGate(MAX_WS_PER_IP, MAX_WS_GLOBAL)
-
-
-def enforce_chat_rate_limit(request: Request) -> str:
-    """Enforce per-IP minute/hour limits and global daily Gemini budget cap."""
-    fp = get_client_fingerprint(request)
-
-    ok_min, retry_min = chat_min_limiter.allow(f"c_m:{fp}", RATE_LIMIT_CHAT_PER_MIN, 60.0)
-    if not ok_min:
-        logger.warning("Chat per-minute rate limit hit [client=%s]", fp[:8])
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit reached ({RATE_LIMIT_CHAT_PER_MIN} AI queries/min). Please retry in {retry_min}s.",
-            headers={"Retry-After": str(retry_min)},
-        )
-
-    ok_hr, retry_hr = chat_hour_limiter.allow(f"c_h:{fp}", RATE_LIMIT_CHAT_PER_HOUR, 3600.0)
-    if not ok_hr:
-        logger.warning("Chat hourly rate limit hit [client=%s]", fp[:8])
-        raise HTTPException(
-            status_code=429,
-            detail="Hourly AI query quota reached. Please try again later.",
-            headers={"Retry-After": str(retry_hr)},
-        )
-
-    ok_day, retry_day = chat_daily_global_limiter.allow(
-        "global_daily_chat", GLOBAL_CHAT_DAILY_LIMIT, 86400.0
-    )
-    if not ok_day:
-        logger.error("Global daily AI chat circuit breaker reached (%d/day)", GLOBAL_CHAT_DAILY_LIMIT)
-        raise HTTPException(
-            status_code=429,
-            detail="Daily Pit Wall AI capacity reached to protect service budget. Please retry tomorrow.",
-            headers={"Retry-After": str(min(retry_day, 3600))},
-        )
-
-    return fp
-
-
 class TTLCache:
-    """Thread-safe bounded in-memory TTL cache for external API responses."""
+    """Thread-safe bounded in-memory TTL cache."""
 
     def __init__(self, ttl_seconds: float = 900.0, max_items: int = 64) -> None:
         self._ttl = ttl_seconds
@@ -259,7 +266,154 @@ class TTLCache:
                 self._store.popitem(last=False)
 
 
+api_limiter = SlidingWindowLimiter()
+auth_fail_limiter = SlidingWindowLimiter(max_tracked_keys=2048)
+user_api_daily_limiter = SlidingWindowLimiter(max_tracked_keys=512)
+chat_min_limiter = SlidingWindowLimiter()
+chat_hour_limiter = SlidingWindowLimiter()
+chat_daily_global_limiter = SlidingWindowLimiter(max_tracked_keys=8)
+
+chat_concurrency = ConcurrencyGate(MAX_CONCURRENT_CHAT_PER_IP, MAX_CONCURRENT_CHAT_GLOBAL)
+ws_concurrency = ConcurrencyGate(MAX_WS_PER_IP, MAX_WS_GLOBAL)
+
 standings_ttl_cache = TTLCache(ttl_seconds=900.0, max_items=32)
+_verified_token_cache = TTLCache(ttl_seconds=60.0, max_items=256)
+
+
+# ---------------------------------------------------------------------------
+# Firebase Google ID Token Verification & Allowlist Enforcement
+# ---------------------------------------------------------------------------
+
+
+def verify_firebase_user_token(raw_token: str, client_fp: str = "ws") -> Dict[str, Any]:
+    """
+    Cryptographically verify a Firebase Google Sign-In ID Token (RS256 JWT)
+    and enforce the fail-closed `ALLOWED_EMAILS` allowlist.
+    """
+    # Brute-force guard against repeated invalid token probing from one IP
+    ok_bf, retry_bf = auth_fail_limiter.allow(f"bf_probe:{client_fp}", 30, 300.0)
+    if not ok_bf:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many authentication attempts. Please wait a few minutes.",
+            headers={"Retry-After": str(retry_bf)},
+        )
+
+    clean_token = str(raw_token or "").strip()
+    if clean_token.lower().startswith("bearer "):
+        clean_token = clean_token[7:].strip()
+
+    if not clean_token or len(clean_token) < 40 or len(clean_token) > 4096:
+        raise HTTPException(status_code=401, detail="Authentication required. Please sign in with Google.")
+
+    token_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
+    claims = _verified_token_cache.get(token_hash)
+
+    if claims is None:
+        try:
+            with _token_verify_lock:
+                claims = google_id_token.verify_firebase_token(
+                    clean_token,
+                    _google_cert_request,
+                    audience=GCP_PROJECT_ID,
+                )
+        except Exception as exc:
+            logger.warning("Rejected invalid/expired Firebase token [client=%s]: %s", client_fp[:8], type(exc).__name__)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired Google session. Please sign in again.",
+            )
+
+        if not claims:
+            raise HTTPException(status_code=401, detail="Invalid authentication token.")
+        _verified_token_cache.set(token_hash, claims)
+
+    exp_ts = int(claims.get("exp") or 0)
+    if exp_ts <= int(time.time()):
+        raise HTTPException(status_code=401, detail="Session token expired. Please refresh.")
+
+    email = str(claims.get("email") or "").strip().lower()
+    email_verified = bool(claims.get("email_verified"))
+    if not email or not email_verified:
+        raise HTTPException(
+            status_code=403,
+            detail="A verified Google email address is required.",
+        )
+
+    allow_map = get_allowed_emails_quota_map()
+    if not allow_map:
+        logger.error("ALLOWED_EMAILS is empty while REQUIRE_AUTH=True; failing closed.")
+        raise HTTPException(
+            status_code=403,
+            detail="Server allowlist (ALLOWED_EMAILS) is not configured yet.",
+        )
+
+    if email not in allow_map:
+        logger.warning("Blocked non-allowlisted Google account: %s", email)
+        raise HTTPException(
+            status_code=403,
+            detail=f"Access restricted: '{email}' is not on the authorized allowlist.",
+        )
+
+    return {
+        "uid": str(claims.get("sub") or claims.get("user_id") or email),
+        "email": email,
+        "name": str(claims.get("name") or email.split("@")[0]),
+        "picture": str(claims.get("picture") or ""),
+        "chat_daily_limit": allow_map[email],
+    }
+
+
+def get_local_dev_user() -> Dict[str, Any]:
+    return {
+        "uid": "local-dev",
+        "email": "local-dev@localhost",
+        "name": "Local Developer",
+        "picture": "",
+        "chat_daily_limit": DEFAULT_USER_CHAT_DAILY_QUOTA,
+    }
+
+
+def enforce_chat_rate_limit(request: Request) -> str:
+    """Enforce per-user/IP minute/hour limits and global daily Gemini budget cap."""
+    user = getattr(request.state, "user", None)
+    fp = get_client_fingerprint(request)
+    rate_key = user["email"] if (user and user.get("email")) else fp
+
+    ok_min, retry_min = chat_min_limiter.allow(
+        f"c_m:{rate_key}", RATE_LIMIT_CHAT_PER_MIN, 60.0
+    )
+    if not ok_min:
+        logger.warning("Velocity per-minute rate limit hit [key=%s]", rate_key[:12])
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit reached ({RATE_LIMIT_CHAT_PER_MIN} Velocity queries/min). Please retry in {retry_min}s.",
+            headers={"Retry-After": str(retry_min)},
+        )
+
+    ok_hr, retry_hr = chat_hour_limiter.allow(
+        f"c_h:{rate_key}", RATE_LIMIT_CHAT_PER_HOUR, 3600.0
+    )
+    if not ok_hr:
+        logger.warning("Velocity hourly rate limit hit [key=%s]", rate_key[:12])
+        raise HTTPException(
+            status_code=429,
+            detail="Hourly Velocity query quota reached. Please try again later.",
+            headers={"Retry-After": str(retry_hr)},
+        )
+
+    ok_day, retry_day = chat_daily_global_limiter.allow(
+        "global_daily_chat", GLOBAL_CHAT_DAILY_LIMIT, 86400.0
+    )
+    if not ok_day:
+        logger.error("Global daily Velocity circuit breaker reached (%d/day)", GLOBAL_CHAT_DAILY_LIMIT)
+        raise HTTPException(
+            status_code=429,
+            detail="Daily project-wide Velocity AI capacity reached to protect service budget. Resets tomorrow.",
+            headers={"Retry-After": str(min(retry_day, 3600))},
+        )
+
+    return rate_key
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +436,7 @@ def validate_year(year: int) -> int:
 
 def validate_event(event: str) -> str:
     clean = str(event or "").strip()
-    if not clean or len(clean) > 80 or ".." in clean or "/" in clean or "\\" in clean:
+    if not clean or len(clean) > 120 or ".." in clean or "/" in clean or "\\" in clean:
         raise HTTPException(status_code=422, detail="Invalid Grand Prix event name.")
     if not _EVENT_SAFE_RE.match(clean):
         raise HTTPException(status_code=422, detail="Event name contains unsupported characters.")
@@ -351,7 +505,7 @@ def safe_http_error(log: logging.Logger, operation: str, exc: Exception) -> HTTP
 
 
 # ---------------------------------------------------------------------------
-# Global HTTP Security Headers, Payload Cap & REST Rate-Limit Middleware
+# Global HTTP Security Headers, Auth Gate, Payload Cap & Rate-Limit Middleware
 # ---------------------------------------------------------------------------
 
 
@@ -366,10 +520,13 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                     content={"detail": "Request payload too large."},
                 )
 
-        # 2. Enforce sliding-window REST API rate limit (skip OPTIONS preflight & /healthz)
         path = request.url.path
-        if request.method != "OPTIONS" and path.startswith("/api/"):
+        is_health = path in ("/api/health", "/healthz")
+
+        if request.method != "OPTIONS" and path.startswith("/api/") and not is_health:
             fp = get_client_fingerprint(request)
+
+            # 2. Enforce sliding-window per-IP REST rate limit
             ok, retry_after = api_limiter.allow(f"api:{fp}", RATE_LIMIT_API_PER_MIN, 60.0)
             if not ok:
                 logger.warning("REST rate limit exceeded [client=%s, path=%s]", fp[:8], path)
@@ -379,9 +536,41 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                     headers={"Retry-After": str(retry_after)},
                 )
 
+            # 3. Enforce cryptographic Google Sign-In & Email Allowlist on all /api/* routes
+            auth_header = request.headers.get("authorization", "")
+            if REQUIRE_AUTH:
+                try:
+                    user_info = verify_firebase_user_token(auth_header, client_fp=fp)
+                except HTTPException as auth_exc:
+                    return JSONResponse(
+                        status_code=auth_exc.status_code,
+                        content={"detail": auth_exc.detail},
+                        headers=auth_exc.headers or {},
+                    )
+
+                # Per-email daily API call cap to prevent runaway scripted compute
+                ok_u, retry_u = user_api_daily_limiter.allow(
+                    f"u_api:{user_info['email']}", DEFAULT_USER_API_DAILY_QUOTA, 86400.0
+                )
+                if not ok_u:
+                    return JSONResponse(
+                        status_code=429,
+                        content={"detail": "Daily account API quota reached. Resets at 00:00 UTC."},
+                        headers={"Retry-After": str(min(retry_u, 3600))},
+                    )
+                request.state.user = user_info
+            else:
+                if auth_header and get_allowed_emails_quota_map():
+                    try:
+                        request.state.user = verify_firebase_user_token(auth_header, client_fp=fp)
+                    except HTTPException:
+                        request.state.user = get_local_dev_user()
+                else:
+                    request.state.user = get_local_dev_user()
+
         response = await call_next(request)
 
-        # 3. Attach hardened HTTP security headers
+        # 4. Attach hardened HTTP security headers
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"

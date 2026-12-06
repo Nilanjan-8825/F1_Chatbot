@@ -1,22 +1,21 @@
 """
-Dual-mode Chat History Persistence Layer (Firestore Native + MySQL Local Fallback).
+Dual-mode Chat History & Per-User Daily Quota Layer (Firestore Native + MySQL Local Fallback).
 
 - In Google Cloud Run (`DB_BACKEND=firestore` or `DB_BACKEND=auto` with `K_SERVICE`),
-  uses Google Cloud Firestore via IAM Application Default Credentials (zero DB passwords,
-  $0/mo free tier, scales to zero).
-- Stores messages in `chat_sessions/{session_id}/messages/{message_id}` with an automatic
-  `expires_at` timestamp (default 30 days) for native Firestore TTL retention compliance
-  and single-field indexing (zero manual composite indexes required).
-- Locally (`DB_BACKEND=mysql` or `auto` outside Cloud Run), preserves parameterized MySQL
-  storage for seamless local development.
+  uses Google Cloud Firestore via IAM Application Default Credentials ($0/mo free tier).
+- Stores messages in `chat_sessions/{session_id}/messages/{message_id}` with automatic
+  30-day `expires_at` TTL retention.
+- Tracks per-email daily Velocity AI usage atomically in `usage_quotas/{YYYY-MM-DD}_{email_hash}`
+  with a 7-day `expires_at` TTL so per-user cost caps persist across Cloud Run cold starts.
 """
 
+import hashlib
 import json
 import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -40,6 +39,10 @@ MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "f1_chatbot")
 _firestore_client = None
 _firestore_lock = threading.Lock()
 
+# Thread-safe local dev fallback quota tracker
+_local_quota_lock = threading.Lock()
+_local_quota_counts: Dict[str, int] = {}
+
 
 def _get_firestore_client():
     global _firestore_client
@@ -47,7 +50,7 @@ def _get_firestore_client():
         return _firestore_client
     with _firestore_lock:
         if _firestore_client is None:
-            from google.cloud import firestore  # Lazy import so local dev works without GCP SDK
+            from google.cloud import firestore
 
             project_id = os.getenv("GCP_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT") or None
             database_id = os.getenv("FIRESTORE_DATABASE", "(default)")
@@ -71,6 +74,83 @@ def _get_mysql_connection(db_name: str = MYSQL_DATABASE):
         read_timeout=3,
         write_timeout=3,
     )
+
+
+def _quota_doc_key(email: str) -> Tuple[str, str]:
+    day_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    email_hash = hashlib.sha256(str(email or "anon").strip().lower().encode("utf-8")).hexdigest()[:24]
+    return day_str, f"{day_str}_{email_hash}"
+
+
+def get_daily_chat_usage(email: str) -> int:
+    """Read how many Velocity AI queries `email` has consumed today (UTC)."""
+    _, doc_id = _quota_doc_key(email)
+    if ACTIVE_BACKEND == "firestore":
+        try:
+            client = _get_firestore_client()
+            snap = client.collection("usage_quotas").document(doc_id).get()
+            if snap.exists:
+                return int((snap.to_dict() or {}).get("chat_count", 0))
+            return 0
+        except Exception as exc:
+            logger.warning("Failed to read daily quota from Firestore: %s", exc)
+
+    with _local_quota_lock:
+        return int(_local_quota_counts.get(doc_id, 0))
+
+
+def consume_daily_chat_quota(email: str, daily_limit: int) -> Tuple[bool, int]:
+    """
+    Atomically check and increment today's Velocity AI query count for `email`.
+    Returns `(allowed, count_after)`.
+    """
+    if daily_limit <= 0:
+        return False, 0
+
+    day_str, doc_id = _quota_doc_key(email)
+
+    if ACTIVE_BACKEND == "firestore":
+        try:
+            from google.cloud import firestore
+
+            client = _get_firestore_client()
+            doc_ref = client.collection("usage_quotas").document(doc_id)
+            now_utc = datetime.now(timezone.utc)
+            expires_utc = now_utc + timedelta(days=7)
+
+            @firestore.transactional
+            def _txn_consume(transaction):
+                snap = doc_ref.get(transaction=transaction)
+                current = int((snap.to_dict() or {}).get("chat_count", 0)) if snap.exists else 0
+                if current >= daily_limit:
+                    return False, current
+                new_count = current + 1
+                transaction.set(
+                    doc_ref,
+                    {
+                        "day": day_str,
+                        "chat_count": new_count,
+                        "daily_limit": daily_limit,
+                        "updated_at": now_utc,
+                        "expires_at": expires_utc,
+                    },
+                    merge=True,
+                )
+                return True, new_count
+
+            return _txn_consume(client.transaction())
+        except Exception as exc:
+            logger.warning("Firestore quota transaction warning (falling back to memory): %s", exc)
+
+    with _local_quota_lock:
+        if len(_local_quota_counts) > 2048:
+            _local_quota_counts.clear()
+        current = int(_local_quota_counts.get(doc_id, 0))
+        if current >= daily_limit:
+            return False, current
+        new_count = current + 1
+        _local_quota_counts[doc_id] = new_count
+        return True, new_count
 
 
 def save_message(
@@ -127,7 +207,6 @@ def save_message(
             logger.warning("Failed to save chat message to Firestore: %s", exc)
         return
 
-    # Local MySQL fallback
     try:
         conn = _get_mysql_connection()
         with conn.cursor() as cursor:
