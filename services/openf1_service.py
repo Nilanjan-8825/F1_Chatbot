@@ -1212,6 +1212,11 @@ def build_openf1_worker_dataframe(
     if agent_type in ("laps", "strategy"):
         b = get_session_bundle(year, event, session_str)
         comp_lookup = _build_driver_lap_compound_lookup(b)
+        pos_by_num = {
+            int(r["driver_number"]): int(r["position"])
+            for r in b["session_result"]
+            if r.get("driver_number") is not None and r.get("position") is not None
+        }
         pit_map = {
             (int(p["driver_number"]), int(p["lap_number"])): (
                 p.get("lane_duration") or p.get("pit_duration") or p.get("stop_duration")
@@ -1240,6 +1245,9 @@ def build_openf1_worker_dataframe(
             rows.append(
                 {
                     "Driver": d["code"],
+                    "FullName": d["full_name"],
+                    "Team": d["team"],
+                    "FinalPosition": pos_by_num.get(num),
                     "LapNumber": lap_n,
                     "LapTime": pd.to_timedelta(float(dur), unit="s") if dur is not None else pd.NaT,
                     "LapTimeSeconds": float(dur) if dur is not None else np.nan,
