@@ -217,10 +217,22 @@ def _extract_track_and_transform(sess, event_fallback: str) -> Tuple[Dict[str, A
 
     raw_x = pd.to_numeric(pos_data["X"], errors="coerce").to_numpy(dtype=np.float64)
     raw_y = pd.to_numeric(pos_data["Y"], errors="coerce").to_numpy(dtype=np.float64)
+    raw_z = (
+        pd.to_numeric(pos_data["Z"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        if "Z" in pos_data.columns
+        else np.zeros(len(raw_x), dtype=np.float64)
+    )
     valid = np.isfinite(raw_x) & np.isfinite(raw_y)
-    raw_x, raw_y = raw_x[valid], raw_y[valid]
+    raw_x, raw_y, raw_z = raw_x[valid], raw_y[valid], raw_z[valid]
     if len(raw_x) < 10:
         raise ValueError("Insufficient valid GPS track coordinates for this session.")
+
+    raw_perim = float(np.sum(np.hypot(np.diff(raw_x), np.diff(raw_y))))
+    unit_to_m = 0.1 if raw_perim > 15000.0 else 1.0
+    track_length_m = max(2500.0, raw_perim * unit_to_m)
+    min_alt_abs_m = float(np.min(raw_z)) * unit_to_m
+    max_alt_abs_m = float(np.max(raw_z)) * unit_to_m
+    rel_z_m = raw_z * unit_to_m - min_alt_abs_m
 
     circuit_info = None
     rotation_angle = 0.0
@@ -242,17 +254,47 @@ def _extract_track_and_transform(sess, event_fallback: str) -> Tuple[Dict[str, A
     total_len = float(cum_len[-1])
 
     if total_len > 0:
-        sample_dists = np.linspace(0.0, total_len, 240, endpoint=False)
+        sample_dists = np.linspace(0.0, total_len, 360, endpoint=False)
         sx = np.interp(sample_dists, cum_len, tx)
         sy = np.interp(sample_dists, cum_len, ty)
+        sz_raw = np.interp(sample_dists, cum_len, rel_z_m)
     else:
-        step = max(1, len(tx) // 240)
-        sx, sy = tx[::step], ty[::step]
+        step = max(1, len(tx) // 360)
+        sx, sy, sz_raw = tx[::step], ty[::step], rel_z_m[::step]
+
+    n_sample = len(sx)
+    k_win = min(13, max(3, n_sample // 24))
+    kernel = np.hanning(k_win + 2)[1:-1]
+    kernel = kernel / np.sum(kernel)
+    padded_z = np.concatenate([sz_raw[-k_win:], sz_raw, sz_raw[:k_win]])
+    smooth_z = np.convolve(padded_z, kernel, mode="same")[k_win : k_win + n_sample]
+    smooth_z = smooth_z - float(np.min(smooth_z))
+
+    step_dist_m = max(1.0, track_length_m / max(1, n_sample))
+    dz_m = (np.roll(smooth_z, -2) - np.roll(smooth_z, 2)) / (4.0 * step_dist_m)
+    grade_pct = np.clip(dz_m * 100.0, -25.0, 25.0)
 
     track_points = [
-        {"x": round(float(sx[i]), 1), "y": round(float(sy[i]), 1)}
-        for i in range(len(sx))
+        {
+            "x": round(float(sx[i]), 1),
+            "y": round(float(sy[i]), 1),
+            "z": round(float(smooth_z[i]), 2),
+            "grade": round(float(grade_pct[i]), 1),
+        }
+        for i in range(n_sample)
     ]
+    peak_idx = int(np.argmax(smooth_z)) if n_sample else 0
+    steep_idx = int(np.argmax(np.abs(grade_pct))) if n_sample else 0
+    elevation_stats = {
+        "min_alt_m": round(min_alt_abs_m, 1),
+        "max_alt_m": round(max(max_alt_abs_m, min_alt_abs_m + (float(np.max(smooth_z)) if n_sample else 0.0)), 1),
+        "elevation_delta_m": round(float(np.max(smooth_z)) if n_sample else 0.0, 1),
+        "max_climb_pct": round(float(np.max(grade_pct)) if n_sample else 0.0, 1),
+        "max_drop_pct": round(float(np.min(grade_pct)) if n_sample else 0.0, 1),
+        "track_length_m": round(track_length_m, 0),
+        "highest_point": track_points[peak_idx] if track_points else {"x": 500.0, "y": 500.0, "z": 0.0},
+        "steepest_point": track_points[steep_idx] if track_points else {"x": 500.0, "y": 500.0, "z": 0.0, "grade": 0.0},
+    }
 
     path_commands = [
         f"{'M' if i == 0 else 'L'} {pt['x']} {pt['y']}"
@@ -354,6 +396,7 @@ def _extract_track_and_transform(sess, event_fallback: str) -> Tuple[Dict[str, A
         "rotation": 0.0,
         "applied_rotation": round(float(rotation_angle), 2),
         "circuit_name": circuit_name,
+        "elevation_stats": elevation_stats,
     }
     return track_dict, transform
 

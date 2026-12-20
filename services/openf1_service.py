@@ -268,6 +268,9 @@ _RECENT_BUNDLE_TTL_SEC = 180.0
 _circuit_track_cache: "collections.OrderedDict[str, Tuple[Dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray]]" = (
     collections.OrderedDict()
 )
+_team_radio_cache: "collections.OrderedDict[int, Tuple[float, List[Dict[str, Any]]]]" = (
+    collections.OrderedDict()
+)
 
 # Token-spacer to stay safely under OpenF1 free-tier burst limit (~3 req/sec)
 _rate_lock = threading.Lock()
@@ -1330,6 +1333,170 @@ def build_openf1_worker_dataframe(
             )
         return pd.DataFrame(rows)
 
+    if agent_type == "incident":
+        b = get_session_bundle(year, event, session_str)
+        sk = b["session_key"]
+        now_m = time.monotonic()
+        with _cache_lock:
+            cached_radio = _team_radio_cache.get(sk)
+            radio_rows = cached_radio[1] if (cached_radio and now_m < cached_radio[0]) else None
+
+        if radio_rows is None:
+            radio_rows = _openf1_get("team_radio", {"session_key": sk})
+            with _cache_lock:
+                _team_radio_cache[sk] = (time.monotonic() + _BUNDLE_TTL_SEC, radio_rows)
+                _team_radio_cache.move_to_end(sk)
+                while len(_team_radio_cache) > _MAX_BUNDLES:
+                    _team_radio_cache.popitem(last=False)
+
+        t0 = _parse_iso_ts(b["meta"].get("date_start")) or 0.0
+        # Build sorted global `(lap_start_ts, lap_number)` timeline to map radio clips to exact laps
+        lap_windows: List[Tuple[float, int]] = []
+        laps_by_drv: Dict[int, List[Dict[str, Any]]] = collections.defaultdict(list)
+        pit_set = {
+            (int(p["driver_number"]), int(p["lap_number"]))
+            for p in b["pit"]
+            if p.get("driver_number") is not None and p.get("lap_number") is not None
+        }
+
+        for lrow in b["laps"]:
+            dn = lrow.get("driver_number")
+            ln = lrow.get("lap_number")
+            if dn is not None and ln is not None:
+                laps_by_drv[int(dn)].append(lrow)
+                ts_l = _parse_iso_ts(lrow.get("date_start"))
+                if ts_l is not None:
+                    lap_windows.append((ts_l, int(ln)))
+        lap_windows.sort(key=lambda x: x[0])
+
+        def _infer_lap_from_ts(ts_val: Optional[float]) -> Optional[int]:
+            if ts_val is None or not lap_windows:
+                return None
+            chosen_lap = lap_windows[0][1]
+            for l_ts, l_num in lap_windows:
+                if l_ts <= ts_val + 1.5:
+                    chosen_lap = l_num
+                else:
+                    break
+            return chosen_lap
+
+        events_out: List[Dict[str, Any]] = []
+
+        # 1. FIA Race Control dispatches (Penalties, Investigations, Track Limits, SC/VSC, Flags)
+        for rc in b["race_control"]:
+            ts = _parse_iso_ts(rc.get("date"))
+            msg = str(rc.get("message") or "").strip()
+            if not msg:
+                continue
+            msg_up = msg.upper()
+            raw_cat = str(rc.get("category") or "").strip()
+            if "PENALTY" in msg_up:
+                cat = "Penalty"
+            elif "INVESTIGATION" in msg_up or "NOTED" in msg_up or "INCIDENT" in msg_up:
+                cat = "Steward Investigation"
+            elif "DELETED" in msg_up or "TRACK LIMITS" in msg_up:
+                cat = "Track Limits"
+            elif raw_cat == "SafetyCar" or "SAFETY CAR" in msg_up or "VSC" in msg_up:
+                cat = "Safety Car / VSC"
+            elif raw_cat == "Flag" or "FLAG" in msg_up or "YELLOW" in msg_up or "RED" in msg_up:
+                cat = "Flag"
+            else:
+                cat = raw_cat or "Race Control"
+
+            dn = rc.get("driver_number")
+            d_info = b["drivers_by_num"].get(int(dn)) if dn is not None and str(dn).isdigit() else None
+            # Also infer driver from message pattern like "CAR 4 (NOR)" if driver_number was omitted
+            if d_info is None:
+                m_car = re.search(r"\(([A-Z]{3})\)", msg_up)
+                if m_car and m_car.group(1) in b["drivers_by_code"]:
+                    d_info = b["drivers_by_code"][m_car.group(1)]
+
+            lap_n = int(rc["lap_number"]) if rc.get("lap_number") is not None else _infer_lap_from_ts(ts)
+            events_out.append(
+                {
+                    "LapNumber": lap_n or 1,
+                    "SessionClock": _format_clock_seconds((ts - t0) if ts else 0.0),
+                    "EventType": "FIA Steward / Race Control",
+                    "Category": cat,
+                    "Driver": d_info["code"] if d_info else "ALL",
+                    "Team": d_info["team"] if d_info else "FIA",
+                    "Message": msg,
+                    "LapLossSeconds": np.nan,
+                    "AudioUrl": "",
+                    "_ts": ts or 0.0,
+                }
+            )
+
+        # 2. OpenF1 Team Radio transmissions with playable Formula 1 MP3 URLs
+        for rad in radio_rows:
+            dn = rad.get("driver_number")
+            rec_url = str(rad.get("recording_url") or "").strip()
+            if dn is None or not rec_url:
+                continue
+            d_info = b["drivers_by_num"].get(int(dn))
+            if not d_info:
+                continue
+            ts = _parse_iso_ts(rad.get("date"))
+            lap_n = _infer_lap_from_ts(ts) or 1
+            events_out.append(
+                {
+                    "LapNumber": lap_n,
+                    "SessionClock": _format_clock_seconds((ts - t0) if ts else 0.0),
+                    "EventType": "Team Radio",
+                    "Category": "Pit-to-Car Radio",
+                    "Driver": d_info["code"],
+                    "Team": d_info["team"],
+                    "Message": f"Team radio transmission ({d_info['code']} • Lap {lap_n})",
+                    "LapLossSeconds": np.nan,
+                    "AudioUrl": rec_url,
+                    "_ts": ts or 0.0,
+                }
+            )
+
+        # 3. Non-pit anomalous lap-time spikes (> +3.0s over driver's clean median pace)
+        for num, d_laps in laps_by_drv.items():
+            d_info = b["drivers_by_num"].get(num)
+            if not d_info:
+                continue
+            clean_durs = sorted(
+                float(x["lap_duration"])
+                for x in d_laps
+                if x.get("lap_duration")
+                and float(x["lap_duration"]) > 40.0
+                and not x.get("is_pit_out_lap")
+                and (num, int(x.get("lap_number") or 0)) not in pit_set
+            )
+            if len(clean_durs) < 5:
+                continue
+            med_dur = clean_durs[len(clean_durs) // 2]
+            for x in d_laps:
+                ln = int(x.get("lap_number") or 0)
+                dur = float(x["lap_duration"]) if x.get("lap_duration") else 0.0
+                if ln <= 1 or dur <= 0 or x.get("is_pit_out_lap") or (num, ln) in pit_set:
+                    continue
+                delta = round(dur - med_dur, 3)
+                if delta >= 3.0:
+                    ts = _parse_iso_ts(x.get("date_start"))
+                    events_out.append(
+                        {
+                            "LapNumber": ln,
+                            "SessionClock": _format_clock_seconds((ts - t0) if ts else 0.0),
+                            "EventType": "Telemetry Anomaly",
+                            "Category": "Sudden Pace Loss",
+                            "Driver": d_info["code"],
+                            "Team": d_info["team"],
+                            "Message": f"{d_info['code']} lost +{delta:.2f}s vs clean median ({med_dur:.2f}s) on non-pit Lap {ln}",
+                            "LapLossSeconds": delta,
+                            "AudioUrl": "",
+                            "_ts": ts or 0.0,
+                        }
+                    )
+
+        events_out.sort(key=lambda e: (int(e["LapNumber"] or 0), float(e["_ts"])))
+        for e in events_out:
+            e.pop("_ts", None)
+        return pd.DataFrame(events_out)
+
     raise ValueError(f"Unsupported OpenF1 worker type: {agent_type}")
 
 
@@ -1371,6 +1538,7 @@ def _build_track_geometry_from_openf1(
     candidate_laps.sort(key=lambda x: float(x["lap_duration"]))
 
     raw_xy = None
+    raw_z = None
     raw_t = None
     for cand in candidate_laps[:4]:
         t0 = _parse_iso_ts(cand["date_start"])
@@ -1386,19 +1554,30 @@ def _build_track_geometry_from_openf1(
         for r in loc_rows:
             ts = _parse_iso_ts(r.get("date"))
             x, y = r.get("x"), r.get("y")
+            z = r.get("z")
             if ts is not None and x is not None and y is not None and (x != 0 or y != 0):
-                pts.append((ts, float(x), float(y)))
+                pts.append((ts, float(x), float(y), float(z) if z is not None else 0.0))
         pts.sort(key=lambda p: p[0])
         if len(pts) >= 80:
             raw_t = np.array([p[0] - pts[0][0] for p in pts], dtype=np.float64)
             raw_xy = np.array([[p[1], p[2]] for p in pts], dtype=np.float64)
+            raw_z = np.array([p[3] for p in pts], dtype=np.float64)
             break
 
     # Fallback elliptical circuit if OpenF1 has no GPS points for an archive test session
     if raw_xy is None or len(raw_xy) < 40:
         theta = np.linspace(0.0, 2.0 * math.pi, 600, endpoint=False)
-        raw_xy = np.column_stack([400.0 * np.cos(theta), 240.0 * np.sin(theta)])
+        raw_xy = np.column_stack([4000.0 * np.cos(theta), 2400.0 * np.sin(theta)])
+        raw_z = 120.0 * np.sin(2.0 * theta) + 60.0 * np.cos(theta)
         raw_t = np.linspace(0.0, 90.0, 600)
+
+    # Convert F1 1/10th-meter (decimeter) telemetry units to real-world meters
+    raw_perim = float(np.sum(np.hypot(np.diff(raw_xy[:, 0]), np.diff(raw_xy[:, 1]))))
+    unit_to_m = 0.1 if raw_perim > 15000.0 else 1.0
+    track_length_m = max(2500.0, raw_perim * unit_to_m)
+    min_alt_abs_m = float(np.min(raw_z)) * unit_to_m if raw_z is not None and len(raw_z) else 0.0
+    max_alt_abs_m = float(np.max(raw_z)) * unit_to_m if raw_z is not None and len(raw_z) else 0.0
+    rel_z_m = (raw_z * unit_to_m - min_alt_abs_m) if raw_z is not None else np.zeros(len(raw_xy))
 
     # Rotate along principal axis for landscape aspect ratio & normalize to [70..930] SVG viewBox
     centered = raw_xy - raw_xy.mean(axis=0)
@@ -1436,16 +1615,46 @@ def _build_track_geometry_from_openf1(
     ref_s_curve[-1] = 1.0
     ref_s_curve = np.maximum.accumulate(ref_s_curve)
 
-    # Uniformly resample closed loop into N=600 points
+    # Uniformly resample closed loop into N=600 points (including circularly smoothed 3D elevation)
     n_pts = 600
     s_uniform = np.linspace(0.0, 1.0, n_pts, endpoint=False)
     spline_x = np.interp(s_uniform, s_raw, norm_x)
     spline_y = np.interp(s_uniform, s_raw, norm_y)
+    spline_z_raw = np.interp(s_uniform, s_raw, rel_z_m)
+
+    # Periodic Hanning smoothing to remove GPS vertical jitter while preserving closed-loop continuity
+    k_win = 15
+    kernel = np.hanning(k_win + 2)[1:-1]
+    kernel = kernel / np.sum(kernel)
+    padded_z = np.concatenate([spline_z_raw[-k_win:], spline_z_raw, spline_z_raw[:k_win]])
+    smooth_z = np.convolve(padded_z, kernel, mode="same")[k_win : k_win + n_pts]
+    smooth_z = smooth_z - float(np.min(smooth_z))
+
+    step_dist_m = max(1.0, track_length_m / n_pts)
+    dz_m = (np.roll(smooth_z, -2) - np.roll(smooth_z, 2)) / (4.0 * step_dist_m)
+    grade_pct = np.clip(dz_m * 100.0, -25.0, 25.0)
 
     track_points = [
-        {"x": round(float(spline_x[i]), 2), "y": round(float(spline_y[i]), 2)}
+        {
+            "x": round(float(spline_x[i]), 2),
+            "y": round(float(spline_y[i]), 2),
+            "z": round(float(smooth_z[i]), 2),
+            "grade": round(float(grade_pct[i]), 1),
+        }
         for i in range(n_pts)
     ]
+    peak_idx = int(np.argmax(smooth_z))
+    steep_idx = int(np.argmax(np.abs(grade_pct)))
+    elevation_stats = {
+        "min_alt_m": round(min_alt_abs_m, 1),
+        "max_alt_m": round(max(max_alt_abs_m, min_alt_abs_m + float(np.max(smooth_z))), 1),
+        "elevation_delta_m": round(float(np.max(smooth_z)), 1),
+        "max_climb_pct": round(float(np.max(grade_pct)), 1),
+        "max_drop_pct": round(float(np.min(grade_pct)), 1),
+        "track_length_m": round(track_length_m, 0),
+        "highest_point": track_points[peak_idx],
+        "steepest_point": track_points[steep_idx],
+    }
     path_string = (
         " ".join(
             f"{'M' if i == 0 else 'L'} {pt['x']} {pt['y']}"
@@ -1517,6 +1726,7 @@ def _build_track_geometry_from_openf1(
         "rotation": 0.0,
         "applied_rotation": round(math.degrees(angle), 2),
         "circuit_name": circuit_name,
+        "elevation_stats": elevation_stats,
     }
     result_tuple = (track_shape, spline_x, spline_y, ref_tau_grid, ref_s_curve)
     with _cache_lock:

@@ -10,6 +10,10 @@ class ChatRequest(BaseModel):
         pattern=r"^[A-Za-z0-9_-]+$",
     )
     user: str = Field(default="Guest", max_length=40)
+    active_year: Optional[int] = Field(default=None, ge=2018, le=2027)
+    active_event: Optional[str] = Field(default=None, max_length=120)
+    active_session: Optional[str] = Field(default=None, max_length=24)
+    replay_lap: Optional[int] = Field(default=None, ge=1, le=120)
 
     @field_validator("question")
     @classmethod
@@ -27,11 +31,22 @@ class VisualData(BaseModel):
     data: Any
 
 
+class ChatAction(BaseModel):
+    type: Literal["open_telemetry", "jump_replay"]
+    label: str = Field(..., max_length=120)
+    year: int
+    event: str = Field(..., max_length=120)
+    session: str = Field(default="R", max_length=24)
+    drivers: List[str] = Field(default_factory=list)
+    lap: Optional[int] = None
+
+
 class ChatResponse(BaseModel):
     session_id: str
     text: str
     citations: List[str]
     visual_data: Optional[VisualData] = None
+    actions: List[ChatAction] = Field(default_factory=list)
     needs_clarification: bool = False
     clarification_question: Optional[str] = None
     quota_remaining: Optional[int] = None
@@ -51,6 +66,8 @@ class SupervisorOutput(BaseModel):
         "TelemetryWorker",
         "WeatherWorker",
         "StrategyWorker",
+        "SimulationWorker",
+        "IncidentWorker",
         "FINISH",
     ]
     needs_clarification: bool = False

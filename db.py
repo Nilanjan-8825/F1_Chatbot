@@ -39,9 +39,10 @@ MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "f1_chatbot")
 _firestore_client = None
 _firestore_lock = threading.Lock()
 
-# Thread-safe local dev fallback quota tracker
+# Thread-safe local dev fallback quota & session history tracker
 _local_quota_lock = threading.Lock()
 _local_quota_counts: Dict[str, int] = {}
+_local_sessions_mem: Dict[str, List[Dict[str, Any]]] = {}
 
 
 def _get_firestore_client():
@@ -153,6 +154,96 @@ def consume_daily_chat_quota(email: str, daily_limit: int) -> Tuple[bool, int]:
         return True, new_count
 
 
+def _dt_to_epoch_ms(val: Any) -> int:
+    if val is None:
+        return int(datetime.now(timezone.utc).timestamp() * 1000)
+    if hasattr(val, "timestamp"):
+        return int(val.timestamp() * 1000)
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def _format_turns_to_thread(session_id: str, turn_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    messages: List[Dict[str, Any]] = [
+        {
+            "id": f"welcome_{session_id[:8]}",
+            "role": "assistant",
+            "text": "Velocity Strategy & Telemetry Intelligence online. Select an executive briefing below or query tyre degradation, pit windows, sector deltas, or full-season championship analytics.",
+        }
+    ]
+    first_q = ""
+    first_ms = _dt_to_epoch_ms(turn_rows[0].get("created_at")) if turn_rows else _dt_to_epoch_ms(None)
+    last_ms = first_ms
+
+    for idx, r in enumerate(turn_rows):
+        q_txt = str(r.get("question") or "").strip()
+        a_txt = str(r.get("response") or "").strip()
+        if not first_q and q_txt:
+            first_q = q_txt
+        ts_ms = _dt_to_epoch_ms(r.get("created_at"))
+        last_ms = max(last_ms, ts_ms)
+
+        visual_obj = None
+        raw_vis = r.get("visual_data_json") or r.get("visual_data")
+        if isinstance(raw_vis, dict):
+            visual_obj = raw_vis
+        elif isinstance(raw_vis, str) and raw_vis.strip():
+            try:
+                visual_obj = json.loads(raw_vis)
+            except Exception:
+                visual_obj = None
+
+        actions_obj = []
+        raw_act = r.get("actions_json") or r.get("actions")
+        if isinstance(raw_act, list):
+            actions_obj = raw_act
+        elif isinstance(raw_act, str) and raw_act.strip():
+            try:
+                actions_obj = json.loads(raw_act)
+            except Exception:
+                actions_obj = []
+
+        raw_cites = r.get("citations")
+        if isinstance(raw_cites, str):
+            try:
+                cites = json.loads(raw_cites)
+            except Exception:
+                cites = [raw_cites] if raw_cites else []
+        elif isinstance(raw_cites, list):
+            cites = raw_cites
+        else:
+            cites = []
+
+        msg_id = str(r.get("message_id") or f"{session_id}_{idx}")
+        if q_txt:
+            messages.append({"id": f"u_{msg_id}", "role": "user", "text": q_txt})
+        if a_txt:
+            messages.append(
+                {
+                    "id": msg_id,
+                    "role": "assistant",
+                    "text": a_txt,
+                    "citations": cites,
+                    "visual_data": visual_obj,
+                    "actions": actions_obj,
+                    "isStreaming": False,
+                }
+            )
+
+    clean_title = first_q.replace("#", "").replace("*", "").replace("`", "").strip()
+    if not clean_title:
+        clean_title = "Velocity Session"
+    elif len(clean_title) > 38:
+        clean_title = clean_title[:38] + "…"
+
+    return {
+        "session_id": str(session_id),
+        "title": clean_title,
+        "created_at": first_ms,
+        "updated_at": last_ms,
+        "messages": messages,
+    }
+
+
 def save_message(
     subquery_id: str,
     session_id: str,
@@ -164,26 +255,51 @@ def save_message(
     citations: Optional[List[str]] = None,
     agents_used: Optional[List[str]] = None,
     visual_data: Optional[Dict[str, Any]] = None,
+    actions: Optional[List[Dict[str, Any]]] = None,
     needs_clarification: bool = False,
+    user_email: str = "",
 ) -> None:
-    """Persist a conversation turn to Firestore (cloud) or MySQL (local)."""
+    """Persist a conversation turn to Firestore (cloud) or MySQL/memory (local)."""
     if ACTIVE_BACKEND == "none":
         return
+
+    norm_email = str(user_email or "").strip().lower()[:120]
+    now_utc = datetime.now(timezone.utc)
+
+    # Keep lightweight bounded local memory mirror so local dev without MySQL still lists sessions
+    with _local_quota_lock:
+        if len(_local_sessions_mem) > 60 and session_id not in _local_sessions_mem:
+            oldest_k = next(iter(_local_sessions_mem))
+            _local_sessions_mem.pop(oldest_k, None)
+        _local_sessions_mem.setdefault(str(session_id), []).append(
+            {
+                "message_id": str(message_id),
+                "user": str(user or "Guest")[:40],
+                "user_email": norm_email,
+                "question": str(question)[:1000],
+                "response": str(response)[:15000],
+                "citations": citations or [],
+                "visual_data": visual_data,
+                "actions": actions or [],
+                "created_at": now_utc,
+            }
+        )
 
     if ACTIVE_BACKEND == "firestore":
         try:
             client = _get_firestore_client()
-            now_utc = datetime.now(timezone.utc)
             expires_utc = now_utc + timedelta(days=CHAT_RETENTION_DAYS)
 
+            session_meta: Dict[str, Any] = {
+                "user": str(user or "Guest")[:40],
+                "updated_at": now_utc,
+                "expires_at": expires_utc,
+            }
+            if norm_email:
+                session_meta["user_email"] = norm_email
+
             session_ref = client.collection("chat_sessions").document(str(session_id))
-            session_ref.set(
-                {
-                    "updated_at": now_utc,
-                    "expires_at": expires_utc,
-                },
-                merge=True,
-            )
+            session_ref.set(session_meta, merge=True)
 
             msg_ref = session_ref.collection("messages").document(str(message_id))
             msg_ref.set(
@@ -192,12 +308,14 @@ def save_message(
                     "session_id": str(session_id),
                     "message_id": str(message_id),
                     "user": str(user or "Guest")[:40],
+                    "user_email": norm_email,
                     "question": str(question)[:1000],
                     "agent_question": str(agent_question)[:1000],
                     "response": str(response)[:15000],
                     "citations": citations or [],
                     "agents_used": agents_used or [],
                     "visual_data_json": json.dumps(visual_data) if visual_data else None,
+                    "actions_json": json.dumps(actions) if actions else None,
                     "needs_clarification": bool(needs_clarification),
                     "created_at": now_utc,
                     "expires_at": expires_utc,
@@ -283,18 +401,167 @@ def get_history(session_id: str, limit: int = 3) -> List[Dict[str, str]]:
         return [{"user": row["question"], "assistant": row["response"]} for row in rows]
     except Exception as exc:
         logger.warning("Failed to fetch chat history from MySQL: %s", exc)
+        with _local_quota_lock:
+            mem_rows = _local_sessions_mem.get(str(session_id), [])[-safe_limit:]
+            return [
+                {"user": str(r.get("question", "")), "assistant": str(r.get("response", ""))}
+                for r in mem_rows
+            ]
+
+
+def list_user_sessions(
+    user_email: str = "",
+    user_name: str = "",
+    limit: int = 25,
+) -> List[Dict[str, Any]]:
+    """
+    List persisted Velocity chat sessions belonging to the authenticated user,
+    including legacy Firestore sessions recorded prior to `user_email` tagging.
+    """
+    if ACTIVE_BACKEND == "none":
         return []
 
+    norm_email = str(user_email or "").strip().lower()
+    norm_name = str(user_name or "").strip().lower()
+    safe_limit = max(1, min(40, int(limit)))
 
-def delete_session(session_id: str) -> int:
-    """Permanently purge all messages for `session_id` (GDPR / DPDP right-to-erasure)."""
+    if ACTIVE_BACKEND == "firestore":
+        try:
+            from google.cloud import firestore
+
+            client = _get_firestore_client()
+            session_snaps = list(
+                client.collection("chat_sessions")
+                .order_by("updated_at", direction=firestore.Query.DESCENDING)
+                .limit(safe_limit * 2)
+                .stream()
+            )
+
+            threads: List[Dict[str, Any]] = []
+            for s_snap in session_snaps:
+                if len(threads) >= safe_limit:
+                    break
+                s_data = s_snap.to_dict() or {}
+                s_email = str(s_data.get("user_email") or "").strip().lower()
+
+                # Reject immediately if explicitly owned by a different email
+                if s_email and norm_email and s_email != norm_email:
+                    continue
+
+                msg_docs = list(
+                    s_snap.reference.collection("messages")
+                    .order_by("created_at", direction=firestore.Query.ASCENDING)
+                    .limit(100)
+                    .stream()
+                )
+                if not msg_docs:
+                    continue
+
+                turn_rows = [m.to_dict() or {} for m in msg_docs]
+
+                # Verify ownership on messages (supporting legacy rows saved under user display name)
+                if not s_email and norm_email:
+                    msg_emails = {
+                        str(r.get("user_email") or "").strip().lower()
+                        for r in turn_rows
+                        if r.get("user_email")
+                    }
+                    if msg_emails:
+                        if norm_email not in msg_emails:
+                            continue
+                    else:
+                        msg_names = {
+                            str(r.get("user") or "").strip().lower()
+                            for r in turn_rows
+                            if r.get("user")
+                        }
+                        email_prefix = norm_email.split("@")[0]
+                        if (
+                            norm_name not in msg_names
+                            and email_prefix not in msg_names
+                            and "guest" not in msg_names
+                        ):
+                            continue
+                    # Backfill user_email onto parent session doc for fast O(1) future filtering
+                    try:
+                        s_snap.reference.set({"user_email": norm_email}, merge=True)
+                    except Exception:
+                        pass
+
+                threads.append(_format_turns_to_thread(s_snap.id, turn_rows))
+
+            threads.sort(key=lambda t: t.get("updated_at", 0), reverse=True)
+            return threads
+        except Exception as exc:
+            logger.warning("Failed to list chat sessions from Firestore: %s", exc)
+            return []
+
+    # MySQL local backend
+    try:
+        conn = _get_mysql_connection()
+        with conn.cursor() as cursor:
+            if norm_name:
+                cursor.execute(
+                    """SELECT session_id, message_id, user, question, response, citations, visual_data, created_at
+                       FROM ai_assistant_messages
+                       WHERE LOWER(user) = %s
+                       ORDER BY created_at ASC
+                       LIMIT 400""",
+                    (norm_name,),
+                )
+            else:
+                cursor.execute(
+                    """SELECT session_id, message_id, user, question, response, citations, visual_data, created_at
+                       FROM ai_assistant_messages
+                       ORDER BY created_at ASC
+                       LIMIT 400"""
+                )
+            rows = list(cursor.fetchall())
+        conn.close()
+
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            sid = str(r.get("session_id") or "")
+            if sid:
+                grouped.setdefault(sid, []).append(r)
+
+        threads = [_format_turns_to_thread(sid, trs) for sid, trs in grouped.items() if trs]
+        threads.sort(key=lambda t: t.get("updated_at", 0), reverse=True)
+        return threads[:safe_limit]
+    except Exception:
+        with _local_quota_lock:
+            threads = []
+            for sid, trs in _local_sessions_mem.items():
+                if not trs:
+                    continue
+                if norm_email and any(
+                    r.get("user_email") and r.get("user_email") != norm_email for r in trs
+                ):
+                    continue
+                threads.append(_format_turns_to_thread(sid, trs))
+            threads.sort(key=lambda t: t.get("updated_at", 0), reverse=True)
+            return threads[:safe_limit]
+
+
+def delete_session(session_id: str, user_email: str = "") -> int:
+    """Permanently purge all messages for `session_id` (enforcing user ownership when set)."""
     if not session_id or ACTIVE_BACKEND == "none":
         return 0
+
+    norm_email = str(user_email or "").strip().lower()
+    with _local_quota_lock:
+        _local_sessions_mem.pop(str(session_id), None)
 
     if ACTIVE_BACKEND == "firestore":
         try:
             client = _get_firestore_client()
             session_ref = client.collection("chat_sessions").document(str(session_id))
+            snap = session_ref.get()
+            if snap.exists and norm_email:
+                owner_email = str((snap.to_dict() or {}).get("user_email") or "").strip().lower()
+                if owner_email and owner_email != norm_email:
+                    logger.warning("Blocked cross-user delete attempt on session %s", session_id[:8])
+                    return 0
             msgs = list(session_ref.collection("messages").limit(200).stream())
             deleted = 0
             if msgs:

@@ -4,10 +4,10 @@ import logging
 import re
 import time
 import uuid
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from models.schemas import ChatRequest, ChatResponse, VisualData
+from models.schemas import ChatAction, ChatRequest, ChatResponse, VisualData
 from services import chat_service
 from security import (
     chat_concurrency,
@@ -48,23 +48,164 @@ Response Architecture & Style Guidelines:
   "data": [{"Column Name": "value", ...}]
 }
 ```
-   - Prefer `"table"` for multi-metric comparisons (so the user can search, filter, and sort the table directly in the UI), `"bar_chart"` for single-metric cross-driver/team rankings, and `"pie_chart"` for share/percentage distributions. Omit the JSON block only when no tabular/comparative metrics exist.
+   - Prefer `"table"` for multi-metric comparisons (so the user can search, filter, sort, and export CSV directly in the UI), `"bar_chart"` for single-metric cross-driver/team rankings, and `"pie_chart"` for share/percentage distributions.
+   - When `Context` contains `AudioUrl` / `Radio Audio` MP3 links from Team Radio rows, preserve them in a `"Radio Audio"` column in the JSON `"table"` so the UI renders inline audio playback controls.
+   - If `Live Replay Sync` is active at a specific lap, frame your analysis strictly as of that race lap without spoiling subsequent race events.
 """
 
+_SURNAME_TO_CODE: Tuple[Tuple[str, str], ...] = (
+    ("verstappen", "VER"),
+    ("norris", "NOR"),
+    ("leclerc", "LEC"),
+    ("hamilton", "HAM"),
+    ("piastri", "PIA"),
+    ("sainz", "SAI"),
+    ("russell", "RUS"),
+    ("alonso", "ALO"),
+    ("perez", "PER"),
+    ("antonelli", "ANT"),
+    ("bearman", "BEA"),
+    ("hadjar", "HAD"),
+    ("gasly", "GAS"),
+    ("albon", "ALB"),
+    ("hulkenberg", "HUL"),
+    ("tsunoda", "TSU"),
+    ("lawson", "LAW"),
+    ("ocon", "OCO"),
+    ("stroll", "STR"),
+    ("bortoleto", "BOR"),
+    ("colapinto", "COL"),
+    ("bottas", "BOT"),
+    ("zhou", "ZHO"),
+    ("ricciardo", "RIC"),
+    ("magnussen", "MAG"),
+    ("sargeant", "SAR"),
+    ("doohan", "DOO"),
+    ("vettel", "VET"),
+    ("raikkonen", "RAI"),
+)
 
-def _build_initial_state(question: str, session_id: str) -> Dict[str, Any]:
+_KNOWN_DRIVER_CODES = {code for _, code in _SURNAME_TO_CODE} | {
+    "VER", "NOR", "LEC", "HAM", "PIA", "SAI", "RUS", "ALO", "PER", "ANT",
+    "BEA", "HAD", "GAS", "ALB", "HUL", "TSU", "LAW", "OCO", "STR", "BOR",
+    "COL", "BOT", "ZHO", "RIC", "MAG", "SAR", "DOO", "VET", "RAI", "MSC",
+    "LAT", "DEV", "GIO", "KUB", "MAZ", "GRO", "KVY",
+}
+
+_SINGLE_EVENT_AGENTS = {
+    "Results Data",
+    "Laps Data",
+    "Telemetry Data",
+    "Weather Data",
+    "Strategy Data",
+    "Strategy Simulation Data",
+    "Stewards & Team Radio Data",
+}
+
+
+def _build_initial_state(body: ChatRequest, session_id: str) -> Dict[str, Any]:
     history = db.get_history(session_id, limit=3)
     history_context = [
         f"[Chat History]: User: {pair['user'][:300]} | Assistant: {pair['assistant'][:600]}"
         for pair in history
     ]
     return {
-        "user_query": question,
+        "user_query": body.question,
+        "active_year": body.active_year,
+        "active_event": (body.active_event or "").strip() or None,
+        "active_session": (body.active_session or "").strip().upper() or None,
+        "replay_lap": body.replay_lap,
         "context": history_context,
         "next_node": "Supervisor",
         "needs_clarification": False,
         "clarification_question": None,
     }
+
+
+def _build_dashboard_actions(
+    result: Dict[str, Any],
+    question: str,
+    agents_used: List[str],
+    visual_data: Optional[VisualData],
+) -> List[ChatAction]:
+    """Generate deterministic 1-click UI navigation pills ('Open in Telemetry' & 'Jump Live Replay')."""
+    if not any(a in _SINGLE_EVENT_AGENTS for a in agents_used):
+        return []
+
+    year = result.get("year")
+    event = str(result.get("event") or "").strip()
+    session_code = str(result.get("session_type") or "R").strip().upper()
+    if not year or not event:
+        return []
+
+    # 1. Extract up to 3 valid F1 driver codes from user query or top visual table rows
+    matched_drivers: List[str] = []
+    q_low = question.lower()
+    for surname, code in _SURNAME_TO_CODE:
+        if surname in q_low and code not in matched_drivers:
+            matched_drivers.append(code)
+
+    for tok in re.findall(r"\b([A-Z]{3})\b", question):
+        if tok in _KNOWN_DRIVER_CODES and tok not in matched_drivers:
+            matched_drivers.append(tok)
+
+    if len(matched_drivers) < 2 and visual_data and isinstance(visual_data.data, list):
+        for row in visual_data.data[:4]:
+            if not isinstance(row, dict):
+                continue
+            for k, v in row.items():
+                if str(k).lower() in ("driver", "abbreviation", "code"):
+                    cand = str(v or "").strip().upper()
+                    if cand in _KNOWN_DRIVER_CODES and cand not in matched_drivers:
+                        matched_drivers.append(cand)
+                        break
+            if len(matched_drivers) >= 2:
+                break
+
+    matched_drivers = matched_drivers[:3]
+
+    # 2. Extract target lap if explicitly discussed or simulated
+    lap_match = re.search(r"\blap\s+(\d{1,2})\b", q_low)
+    target_lap: Optional[int] = int(lap_match.group(1)) if lap_match else None
+    if target_lap is None and result.get("replay_lap"):
+        target_lap = int(result["replay_lap"])
+
+    short_ev = re.sub(r"(?i)^formula\s*1\s*", "", event).strip()
+    short_ev = short_ev[:28] + "…" if len(short_ev) > 28 else short_ev
+
+    actions: List[ChatAction] = []
+    drv_txt = " vs ".join(matched_drivers[:2]) if matched_drivers else f"{year} {short_ev}"
+    lap_suffix = f" (Lap {target_lap})" if target_lap else ""
+
+    actions.append(
+        ChatAction(
+            type="open_telemetry",
+            label=f"Open {drv_txt} in Telemetry{lap_suffix}",
+            year=int(year),
+            event=event,
+            session=session_code,
+            drivers=matched_drivers,
+            lap=target_lap,
+        )
+    )
+
+    replay_label = (
+        f"Jump Live Replay to Lap {target_lap}"
+        if target_lap
+        else f"Launch {year} {short_ev} ({session_code}) Replay"
+    )
+    actions.append(
+        ChatAction(
+            type="jump_replay",
+            label=replay_label,
+            year=int(year),
+            event=event,
+            session=session_code,
+            drivers=matched_drivers,
+            lap=target_lap,
+        )
+    )
+    return actions
 
 
 def _synthesize_answer(question: str, raw_context: str) -> Tuple[str, Optional[VisualData]]:
@@ -130,11 +271,24 @@ def _enforce_user_daily_quota(request: Request) -> Tuple[Dict[str, Any], int, in
     return user, remaining, limit
 
 
+@router.get("/api/chat/sessions")
+def list_chat_sessions(request: Request, limit: int = 25):
+    """Return persisted Cloud Firestore / DB chat sessions for the signed-in user."""
+    user = getattr(request.state, "user", None) or get_local_dev_user()
+    sessions = db.list_user_sessions(
+        user_email=user["email"],
+        user_name=user["name"],
+        limit=max(1, min(40, int(limit))),
+    )
+    return {"sessions": sessions}
+
+
 @router.delete("/api/chat/session/{session_id}")
-def delete_chat_session(session_id: str):
+def delete_chat_session(request: Request, session_id: str):
     """GDPR / DPDP right-to-erasure endpoint for deleting stored conversation logs."""
+    user = getattr(request.state, "user", None) or get_local_dev_user()
     clean_id = validate_session_id(session_id)
-    deleted = db.delete_session(clean_id)
+    deleted = db.delete_session(clean_id, user_email=user["email"])
     return {"status": "ok", "session_id": clean_id, "deleted": deleted}
 
 
@@ -155,7 +309,7 @@ async def chat_endpoint(request: Request, body: ChatRequest):
         t0 = time.perf_counter()
 
         logger.info("POST /api/chat [session=%s, user=%s]: %s", session_id[:8], user["email"], body.question[:80])
-        initial_state = _build_initial_state(body.question, session_id)
+        initial_state = _build_initial_state(body, session_id)
         loop = asyncio.get_running_loop()
 
         task = loop.run_in_executor(
@@ -185,6 +339,7 @@ async def chat_endpoint(request: Request, body: ChatRequest):
                 session_id=session_id,
                 message_id=message_id,
                 user=user["name"],
+                user_email=user["email"],
                 question=body.question,
                 agent_question=body.question,
                 response=clarification_q,
@@ -208,21 +363,26 @@ async def chat_endpoint(request: Request, body: ChatRequest):
         ]
 
         synth_question = result.get("effective_query") or body.question
+        if body.replay_lap:
+            synth_question = f"{synth_question} [Live Replay Sync: Spoiler-locked at Lap {body.replay_lap}]"
         final_text, visual_data = await loop.run_in_executor(
             None, lambda: _synthesize_answer(synth_question, raw_context)
         )
+        actions = _build_dashboard_actions(result, synth_question, agents_used, visual_data)
 
         db.save_message(
             subquery_id=subquery_id,
             session_id=session_id,
             message_id=message_id,
             user=user["name"],
+            user_email=user["email"],
             question=body.question,
             agent_question=synth_question,
             response=final_text,
             citations=["FastF1 / OpenF1 Telemetry"],
             agents_used=agents_used,
             visual_data=visual_data.model_dump() if visual_data else None,
+            actions=[a.model_dump() for a in actions],
         )
         logger.info("Velocity chat completed in %.2fs (agents=%s)", time.perf_counter() - t0, agents_used)
 
@@ -231,6 +391,7 @@ async def chat_endpoint(request: Request, body: ChatRequest):
             text=final_text,
             citations=["FastF1 / OpenF1 Telemetry"],
             visual_data=visual_data,
+            actions=actions,
             quota_remaining=quota_remaining,
             quota_limit=quota_limit,
         )
@@ -272,7 +433,7 @@ async def chat_stream_endpoint(request: Request, body: ChatRequest):
     def run_pipeline() -> None:
         token = chat_service.step_emitter_var.set(emit)
         try:
-            initial_state = _build_initial_state(body.question, session_id)
+            initial_state = _build_initial_state(body, session_id)
             result = chat_service.f1_chatbot.invoke(initial_state, {"recursion_limit": 10})
 
             if result.get("needs_clarification"):
@@ -284,6 +445,7 @@ async def chat_stream_endpoint(request: Request, body: ChatRequest):
                     session_id=session_id,
                     message_id=message_id,
                     user=user["name"],
+                    user_email=user["email"],
                     question=body.question,
                     agent_question=body.question,
                     response=clarification_q,
@@ -320,7 +482,10 @@ async def chat_stream_endpoint(request: Request, body: ChatRequest):
                 "Formatting final answer & structured visual...",
             )
             synth_question = result.get("effective_query") or body.question
+            if body.replay_lap:
+                synth_question = f"{synth_question} [Live Replay Sync: Spoiler-locked at Lap {body.replay_lap}]"
             final_text, visual_data = _synthesize_answer(synth_question, raw_context)
+            actions = _build_dashboard_actions(result, synth_question, agents_used, visual_data)
             chat_service.emit_step(
                 synth_id,
                 "Velocity Synthesizer",
@@ -329,17 +494,20 @@ async def chat_stream_endpoint(request: Request, body: ChatRequest):
             )
 
             visual_dict = visual_data.model_dump() if visual_data else None
+            actions_list = [a.model_dump() for a in actions]
             db.save_message(
                 subquery_id=subquery_id,
                 session_id=session_id,
                 message_id=message_id,
                 user=user["name"],
+                user_email=user["email"],
                 question=body.question,
                 agent_question=synth_question,
                 response=final_text,
                 citations=["FastF1 / OpenF1 Telemetry"],
                 agents_used=agents_used,
                 visual_data=visual_dict,
+                actions=actions_list,
             )
             logger.info(
                 "Stream Velocity chat completed in %.2fs (agents=%s)",
@@ -354,6 +522,7 @@ async def chat_stream_endpoint(request: Request, body: ChatRequest):
                     "text": final_text,
                     "citations": ["FastF1 / OpenF1 Telemetry"],
                     "visual_data": visual_dict,
+                    "actions": actions_list,
                     "agents_used": agents_used,
                     "needs_clarification": False,
                     "quota_remaining": quota_remaining,

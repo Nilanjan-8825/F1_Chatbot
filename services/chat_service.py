@@ -40,6 +40,8 @@ WORKER_FRIENDLY_NAMES: Dict[str, str] = {
     "TelemetryWorker": "Car Telemetry Agent",
     "WeatherWorker": "Weather Analysis Agent",
     "StrategyWorker": "Tire Strategy Agent",
+    "SimulationWorker": "Pit Wall Strategy Simulator",
+    "IncidentWorker": "Stewards & Team Radio Agent",
 }
 
 
@@ -189,6 +191,10 @@ class F1AgentState(TypedDict, total=False):
     year: int
     event: str
     session_type: str
+    active_year: Optional[int]
+    active_event: Optional[str]
+    active_session: Optional[str]
+    replay_lap: Optional[int]
     context: Annotated[List[str], operator.add]
     next_node: str
     is_multi_step: bool
@@ -367,6 +373,98 @@ def _load_worker_dataframe(agent_type: str, year: int, event: str, session_str: 
             "clean-lap median pace and stint degradation (late-stint minus early-stint clean lap seconds) per driver/team."
         )
 
+    elif agent_type == "simulation":
+        df, _ = _load_worker_dataframe("strategy", year, event, session_str)
+        work = df.copy()
+        if "LapTimeSeconds" not in work.columns and "LapTime" in work.columns:
+            work["LapTimeSeconds"] = work["LapTime"].dt.total_seconds()
+        df = work
+
+        valid = work[work["LapTimeSeconds"].notna() & (work["LapTimeSeconds"] > 40.0)].copy()
+        is_pit = pd.Series(False, index=valid.index)
+        if "PitInTime" in valid.columns:
+            is_pit = is_pit | valid["PitInTime"].notna()
+        if "PitOutTime" in valid.columns:
+            is_pit = is_pit | valid["PitOutTime"].notna()
+
+        clean = valid[~is_pit].copy()
+        session_med = float(clean["LapTimeSeconds"].median()) if not clean.empty else 90.0
+        clean = clean[clean["LapTimeSeconds"] <= session_med * 1.12]
+
+        # Estimate empirical pit-lane loss from actual pit in/out lap excesses vs session clean median
+        pit_laps_df = valid[is_pit]
+        est_pit_loss = 22.0
+        if not pit_laps_df.empty and not clean.empty:
+            excess = float((pit_laps_df["LapTimeSeconds"] - session_med).clip(lower=6.0, upper=32.0).median())
+            # A pit stop typically splits excess across in-lap + out-lap (~1.35x single-lap excess)
+            est_pit_loss = round(max(18.0, min(27.5, excess * 1.35 if excess < 16.0 else excess)), 2)
+
+        comp_models = []
+        if not clean.empty and "Compound" in clean.columns and "TyreLife" in clean.columns:
+            for comp_name, grp in clean.groupby(clean["Compound"].astype(str).str.upper()):
+                if comp_name in ("UNKNOWN", "NAN", "NONE") or len(grp) < 4:
+                    continue
+                ages = pd.to_numeric(grp["TyreLife"], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+                secs = grp["LapTimeSeconds"].to_numpy(dtype=float)
+                if len(np.unique(ages)) >= 3:
+                    slope, intercept = np.polyfit(ages, secs, 1)
+                    slope = float(max(0.01, min(0.38, slope)))
+                    base_p = float(np.median(secs - slope * (ages - 1.0)))
+                else:
+                    slope = 0.065
+                    base_p = float(np.median(secs))
+                comp_models.append(f"{comp_name}: base={base_p:.3f}s + {slope:.3f}s/lap_age")
+
+        model_summary = "; ".join(comp_models) if comp_models else f"Clean median={session_med:.3f}s, default_deg=0.070s/lap"
+        instructions = (
+            f"What-If Pit Wall Strategy & Undercut/Overcut Simulator DataFrame for {year} {event} ({session_str}).\n"
+            f"- Calibrated Pit-Lane Time Loss (`PIT_LOSS_SEC`): {est_pit_loss:.2f}s per stop.\n"
+            f"- Empirical Compound Pace & Degradation Curves: {model_summary}.\n"
+            "SIMULATION METHODOLOGY: Compute the target driver's personal clean-pace offset vs field clean median, "
+            "compare their ACTUAL cumulative race/stint time against the SIMULATED alternative pit lap(s) and compound(s) "
+            "using `simulated_lap_sec = compound_base + driver_offset + deg_slope * sim_tyre_age` plus `PIT_LOSS_SEC` on pit laps. "
+            "Report actual vs simulated stint breakdown, net seconds gained/lost (`negative delta = faster`), and undercut/overcut verdict."
+        )
+
+    elif agent_type == "incident":
+        df = pd.DataFrame()
+        try:
+            df = openf1_service.build_openf1_worker_dataframe("incident", year, event, session_str)
+        except Exception:
+            df = pd.DataFrame()
+
+        if df.empty:
+            session = FastF1Service.get_session(year, event, session_str, with_messages=True)
+            msgs = getattr(session, "race_control_messages", None)
+            if msgs is not None and not msgs.empty:
+                rows = []
+                for _, r in msgs.iterrows():
+                    rows.append(
+                        {
+                            "LapNumber": int(float(r["Lap"])) if pd.notna(r.get("Lap")) else 1,
+                            "SessionClock": str(r.get("Time", ""))[:8],
+                            "EventType": "FIA Steward / Race Control",
+                            "Category": str(r.get("Category") or "Info"),
+                            "Driver": str(r.get("RacingNumber") or "ALL"),
+                            "Team": "FIA",
+                            "Message": str(r.get("Message") or ""),
+                            "LapLossSeconds": np.nan,
+                            "AudioUrl": "",
+                        }
+                    )
+                df = pd.DataFrame(rows)
+
+        if df.empty:
+            raise ValueError(f"No FIA steward dispatches or team radio records found for {year} {event} ({session_str}).")
+
+        instructions = (
+            f"Unified FIA Steward Dispatches, Team Radio Transmissions & Non-Pit Lap-Time Spikes for {year} {event} ({session_str}).\n"
+            "- 'EventType': `'FIA Steward / Race Control'`, `'Team Radio'`, or `'Telemetry Anomaly'`.\n"
+            "- 'Category': `'Penalty'`, `'Steward Investigation'`, `'Track Limits'`, `'Safety Car / VSC'`, `'Flag'`, `'Pit-to-Car Radio'`, or `'Sudden Pace Loss'`.\n"
+            "- 'AudioUrl': Direct playable Formula 1 MP3 URL for Team Radio rows (include `'AudioUrl'` as a column named `'Radio Audio'` in `primary_data` whenever returning Team Radio rows so the UI renders an inline Play button!).\n"
+            "Correlate sudden driver lap-time losses (`LapLossSeconds`) with nearby flags, steward investigations, penalties, or team radio calls on `LapNumber +/- 1`."
+        )
+
     else:
         raise ValueError(f"Unknown agent type: {agent_type}")
 
@@ -489,8 +587,21 @@ def supervisor_node(state: F1AgentState):
         "Checking if additional F1 data is needed..." if has_prior_context else "Routing question to specialized F1 agent...",
     )
 
+    active_replay_ctx = ""
+    if state.get("active_year") and state.get("active_event"):
+        lap_note = (
+            f" at Live Replay Lap {state['replay_lap']} (SPOILER-LOCKED to Lap {state['replay_lap']})"
+            if state.get("replay_lap")
+            else ""
+        )
+        active_replay_ctx = (
+            f"Active UI Dashboard Session: {state['active_year']} {state['active_event']} "
+            f"({state.get('active_session') or 'R'}){lap_note}"
+        )
+
     supervisor_prompt = """You are Velocity's F1 Data Orchestrator routing Formula 1 questions to specialized data workers.
 {calendar_context}
+{active_replay_ctx}
 
 Available Workers:
 1. 'ScheduleWorker': Season calendar formats, race counts, and race venues/dates. (Needs only `year`.)
@@ -499,22 +610,25 @@ Available Workers:
 4. 'LapsWorker': Lap times, sector times, speed traps, tire compounds, and stints of ONE specific Grand Prix session.
 5. 'TelemetryWorker': High-frequency car telemetry (throttle/brake/RPM/DRS trace) of ONE specific Grand Prix session.
 6. 'WeatherWorker': Weather conditions during a specific session (temperature, humidity, wind, rain).
-7. 'StrategyWorker': Tire strategy, pit stops, stint lengths, undercuts/overcuts, and degradation of ONE specific Grand Prix session.
+7. 'StrategyWorker': Historical tire strategy, pit stops, stint lengths, and degradation of ONE specific Grand Prix session.
+8. 'SimulationWorker': WHAT-IF pit wall strategy simulator & undercut/overcut calculator (e.g., "What if Hamilton pitted on Lap 18 for Hards instead of Lap 25?", "Simulate 1-stop vs 2-stop for Leclerc", "Should Norris undercut right now?").
+9. 'IncidentWorker': FIA Steward investigations, time/grid penalties, track-limit lap deletions, yellow/SC/VSC/red flag incidents, sudden lap-time loss root-cause correlation, and OpenF1 Team Radio transmissions/clips of ONE specific Grand Prix session.
 
 Session Type (`session_type`) Rules — CRITICAL:
 - Set `session_type='Q'` whenever the user asks about **pole position**, qualifying results, Q1/Q2/Q3 times, qualifying knockouts, or Saturday qualifying!
 - Set `session_type='S'` for Sprint race, `'SQ'` for Sprint Qualifying / Shootout, `'FP1'`/`'FP2'`/`'FP3'` for Practice, and `'R'` for the main Grand Prix Race.
 
-Follow-Up & Relative Date Rules:
-- If `<user_query>` is a short clarification reply (e.g. "abu dabhi, 2026" or "2025 Monza"), combine it with `[Chat History]` in `Current State Context` so you preserve the user's original question (e.g., if they previously asked "Who got pole yesterday?", keep `session_type='Q'` and set `standalone_question="Who got pole position at the 2026 Abu Dhabi Grand Prix?"`).
+Follow-Up, Live Replay Sync & Relative Date Rules:
+- If `Active UI Dashboard Session` is provided above and the user refers to "this race", "this lap", "right now", "so far", or asks a single-race question without naming a different event/year, automatically use `Active UI Dashboard Session`'s year, event, and session (do NOT ask for clarification!).
+- If `<user_query>` is a short clarification reply (e.g. "abu dabhi, 2026" or "2025 Monza"), combine it with `[Chat History]` in `Current State Context` so you preserve the user's original question.
 - Correct obvious event spelling typos (e.g., "abu dabhi" -> "Abu Dhabi Grand Prix").
-- Always populate `standalone_question` with the complete self-contained F1 question including resolved year, event, and session.
+- Always populate `standalone_question` with the complete self-contained F1 question including resolved year, event, and session (and replay lap cap if Live Replay Sync is active).
 - If the user says "yesterday", "today", or "the last race", infer `year` and `event` from `Current UTC Date` and `Recent/Active Weekends` above whenever unambiguous!
 
 Clarification Rules (set `needs_clarification=True, next_node='FINISH'` ONLY IF):
-1. `year` is missing and cannot be inferred from `[Chat History]` or relative date ("yesterday"/"today"/"this season").
-2. Question is about a SINGLE race/session and `event` is missing and not inferable from `[Chat History]` or relative date. (NEVER ask for `event` on full-season streak/standings/schedule questions!)
-3. Ambiguous multi-GP country ("US race" -> Miami / Austin / Las Vegas; "Italy race" -> Monza / Imola).
+1. `year` is missing and cannot be inferred from `Active UI Dashboard Session`, `[Chat History]`, or relative date.
+2. Question is about a SINGLE race/session and `event` is missing and not inferable from `Active UI Dashboard Session`, `[Chat History]`, or relative date. (NEVER ask for `event` on full-season streak/standings/schedule questions!)
+3. Ambiguous multi-GP country ("US race" -> Miami / Austin / Las Vegas; "Italy race" -> Monza / Imola) when not matching `Active UI Dashboard Session`.
 
 Multi-Step Rule:
 - Set `is_multi_step=False` if ONE worker can answer the question (true for >90% of queries).
@@ -533,6 +647,7 @@ Current State Context: {context}
     structured_llm = llm.with_structured_output(SupervisorOutput)
     formatted_prompt = supervisor_prompt.format(
         calendar_context=_get_calendar_date_context(),
+        active_replay_ctx=active_replay_ctx,
         user_query=state.get("user_query", ""),
         context="\n".join(state.get("context", [])),
     )
@@ -598,6 +713,8 @@ VALID_WORKER_NODES = {
     "TelemetryWorker",
     "WeatherWorker",
     "StrategyWorker",
+    "SimulationWorker",
+    "IncidentWorker",
 }
 
 
@@ -611,6 +728,8 @@ def supervisor_router(
     "TelemetryWorker",
     "WeatherWorker",
     "StrategyWorker",
+    "SimulationWorker",
+    "IncidentWorker",
     "__end__",
 ]:
     next_step = state.get("next_node", "FINISH")
@@ -644,9 +763,46 @@ def _run_worker(agent_type: str, node_key: str, label: str, state: F1AgentState)
 
     try:
         df, instructions = _load_worker_dataframe(agent_type, year, event, session_str)
-        emit_step(load_step_id, friendly, "done", f"Loaded {label.lower()} ({len(df)} rows)")
+
+        # Feature 1: Live Replay Frame Awareness — clamp lap-indexed DataFrames to `replay_lap`
+        # when synced to the active replay session so Velocity analyzes race state without spoilers!
+        replay_lap = state.get("replay_lap")
+        active_ev_fold = str(state.get("active_event") or "").strip().lower()
+        routed_ev_fold = str(event or "").strip().lower()
+        is_synced_session = bool(
+            replay_lap
+            and state.get("active_year") == year
+            and (
+                not active_ev_fold
+                or active_ev_fold in routed_ev_fold
+                or routed_ev_fold in active_ev_fold
+                or any(
+                    tok in routed_ev_fold
+                    for tok in active_ev_fold.split()
+                    if len(tok) >= 4 and tok not in ("formula", "grand", "prix")
+                )
+            )
+        )
 
         analyst_question = state.get("effective_query") or state["user_query"]
+        if is_synced_session and "LapNumber" in df.columns and agent_type != "simulation":
+            capped = df[pd.to_numeric(df["LapNumber"], errors="coerce").fillna(0) <= int(replay_lap)].copy()
+            if not capped.empty:
+                df = capped
+                instructions = (
+                    f"[LIVE REPLAY FRAME SYNC ACTIVE: Data is spoiler-locked through Lap {replay_lap}. "
+                    f"Analyze race state strictly up to Lap {replay_lap} without spoiling later laps.]\n"
+                    + instructions
+                )
+                analyst_question = f"{analyst_question} (Analyze as of Live Replay Lap {replay_lap})"
+
+        emit_step(
+            load_step_id,
+            friendly,
+            "done",
+            f"Loaded {label.lower()} ({len(df)} rows{f' • synced ≤ L{replay_lap}' if is_synced_session and 'LapNumber' in df.columns else ''})",
+        )
+
         output = _run_pandas_analyst(df, instructions, analyst_question, friendly)
         logger.info("Worker [%s] finished in %.2fs", node_key, time.perf_counter() - t0)
         return {
@@ -690,6 +846,14 @@ def strategy_worker_node(state: F1AgentState):
     return _run_worker("strategy", "StrategyWorker", "Strategy Data", state)
 
 
+def simulation_worker_node(state: F1AgentState):
+    return _run_worker("simulation", "SimulationWorker", "Strategy Simulation Data", state)
+
+
+def incident_worker_node(state: F1AgentState):
+    return _run_worker("incident", "IncidentWorker", "Stewards & Team Radio Data", state)
+
+
 workflow = StateGraph(F1AgentState)
 
 workflow.add_node("Supervisor", supervisor_node)
@@ -700,6 +864,8 @@ workflow.add_node("LapsWorker", laps_worker_node)
 workflow.add_node("TelemetryWorker", telemetry_worker_node)
 workflow.add_node("WeatherWorker", weather_worker_node)
 workflow.add_node("StrategyWorker", strategy_worker_node)
+workflow.add_node("SimulationWorker", simulation_worker_node)
+workflow.add_node("IncidentWorker", incident_worker_node)
 
 workflow.set_entry_point("Supervisor")
 
@@ -714,6 +880,8 @@ workflow.add_conditional_edges(
         "TelemetryWorker": "TelemetryWorker",
         "WeatherWorker": "WeatherWorker",
         "StrategyWorker": "StrategyWorker",
+        "SimulationWorker": "SimulationWorker",
+        "IncidentWorker": "IncidentWorker",
         END: END,
     },
 )
