@@ -195,6 +195,7 @@ class F1AgentState(TypedDict, total=False):
     active_event: Optional[str]
     active_session: Optional[str]
     replay_lap: Optional[int]
+    user_driver_prefs: Optional[str]
     context: Annotated[List[str], operator.add]
     next_node: str
     is_multi_step: bool
@@ -599,9 +600,12 @@ def supervisor_node(state: F1AgentState):
             f"({state.get('active_session') or 'R'}){lap_note}"
         )
 
+    user_prefs_ctx = state.get("user_driver_prefs") or ""
+
     supervisor_prompt = """You are Velocity's F1 Data Orchestrator routing Formula 1 questions to specialized data workers.
 {calendar_context}
 {active_replay_ctx}
+{user_prefs_ctx}
 
 Available Workers:
 1. 'ScheduleWorker': Season calendar formats, race counts, and race venues/dates. (Needs only `year`.)
@@ -623,6 +627,7 @@ Follow-Up, Live Replay Sync & Relative Date Rules:
 - If `<user_query>` is a short clarification reply (e.g. "abu dabhi, 2026" or "2025 Monza"), combine it with `[Chat History]` in `Current State Context` so you preserve the user's original question.
 - Correct obvious event spelling typos (e.g., "abu dabhi" -> "Abu Dhabi Grand Prix").
 - Always populate `standalone_question` with the complete self-contained F1 question including resolved year, event, and session (and replay lap cap if Live Replay Sync is active).
+- If `Authenticated User F1 Driver Watchlist` is provided above and the user asks about "my favorite driver", "my driver", or "my followed drivers" / "drivers I follow", resolve those exact 3-letter driver codes into `standalone_question` so the worker analyzes them directly!
 - If the user says "yesterday", "today", or "the last race", infer `year` and `event` from `Current UTC Date` and `Recent/Active Weekends` above whenever unambiguous!
 
 Clarification Rules (set `needs_clarification=True, next_node='FINISH'` ONLY IF):
@@ -648,6 +653,7 @@ Current State Context: {context}
     formatted_prompt = supervisor_prompt.format(
         calendar_context=_get_calendar_date_context(),
         active_replay_ctx=active_replay_ctx,
+        user_prefs_ctx=user_prefs_ctx,
         user_query=state.get("user_query", ""),
         context="\n".join(state.get("context", [])),
     )

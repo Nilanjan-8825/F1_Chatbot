@@ -13,6 +13,8 @@ import hashlib
 import json
 import logging
 import os
+import re
+import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,6 +45,7 @@ _firestore_lock = threading.Lock()
 _local_quota_lock = threading.Lock()
 _local_quota_counts: Dict[str, int] = {}
 _local_sessions_mem: Dict[str, List[Dict[str, Any]]] = {}
+_local_profiles_mem: Dict[str, Dict[str, Any]] = {}
 
 
 def _get_firestore_client():
@@ -589,3 +592,161 @@ def delete_session(session_id: str, user_email: str = "") -> int:
     except Exception as exc:
         logger.warning("Failed to delete chat session from MySQL: %s", exc)
         return 0
+
+
+# ---------------------------------------------------------------------------
+# Persistent User Profile Storage (`user_profiles/{email_hash}`)
+# ---------------------------------------------------------------------------
+
+
+def _profile_doc_id(email: str) -> str:
+    norm = str(email or "anon").strip().lower()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
+
+
+def _default_username_from_email(email: str) -> str:
+    prefix = str(email or "driver").split("@")[0]
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix).strip("._-")
+    if len(cleaned) < 2:
+        cleaned = "f1_driver"
+    return cleaned[:32]
+
+
+def _local_profiles_file_path() -> str:
+    default_dir = (
+        os.path.join(tempfile.gettempdir(), "f1_data") if os.getenv("K_SERVICE") else "data"
+    )
+    data_dir = os.getenv("DATA_DIR", default_dir)
+    os.makedirs(data_dir, mode=0o700, exist_ok=True)
+    return os.path.join(data_dir, "user_profiles.json")
+
+
+def _read_local_profiles_disk() -> Dict[str, Dict[str, Any]]:
+    fpath = _local_profiles_file_path()
+    if not os.path.isfile(fpath):
+        return {}
+    try:
+        with open(fpath, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+            return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_local_profiles_disk(all_profiles: Dict[str, Dict[str, Any]]) -> None:
+    fpath = _local_profiles_file_path()
+    try:
+        with open(fpath, "w", encoding="utf-8") as fh:
+            json.dump(all_profiles, fh, ensure_ascii=False)
+    except Exception as exc:
+        logger.warning("Could not write local profile cache: %s", exc)
+
+
+def get_user_profile(
+    email: str,
+    fallback_name: str = "",
+    fallback_picture: str = "",
+) -> Dict[str, Any]:
+    """
+    Retrieve saved user profile from Cloud Firestore (or local disk/memory fallback).
+    `email` is always enforced as the immutable primary identity.
+    """
+    norm_email = str(email or "local-dev@localhost").strip().lower()
+    doc_id = _profile_doc_id(norm_email)
+
+    default_avatar = (
+        {"type": "google", "id": "google"}
+        if fallback_picture
+        else {"type": "initials", "id": "initials"}
+    )
+    base_profile: Dict[str, Any] = {
+        "email": norm_email,
+        "full_name": (fallback_name or norm_email.split("@")[0] or "F1 Driver").strip()[:60],
+        "username": _default_username_from_email(norm_email),
+        "date_of_birth": "",
+        "country": "",
+        "favorite_driver": "",
+        "followed_drivers": [],
+        "avatar": default_avatar,
+    }
+
+    stored: Optional[Dict[str, Any]] = None
+    if ACTIVE_BACKEND == "firestore":
+        try:
+            client = _get_firestore_client()
+            snap = client.collection("user_profiles").document(doc_id).get()
+            if snap.exists:
+                stored = snap.to_dict() or {}
+        except Exception as exc:
+            logger.warning("Failed to read user profile from Firestore: %s", exc)
+
+    if stored is None:
+        with _local_quota_lock:
+            if not _local_profiles_mem:
+                _local_profiles_mem.update(_read_local_profiles_disk())
+            stored = _local_profiles_mem.get(doc_id)
+
+    if stored:
+        base_profile["full_name"] = str(stored.get("full_name") or base_profile["full_name"])[:60]
+        base_profile["username"] = str(stored.get("username") or base_profile["username"])[:32]
+        base_profile["date_of_birth"] = str(stored.get("date_of_birth") or "")[:10]
+        base_profile["country"] = str(stored.get("country") or "")[:56]
+        base_profile["favorite_driver"] = str(stored.get("favorite_driver") or "")[:4]
+        raw_followed = stored.get("followed_drivers")
+        base_profile["followed_drivers"] = (
+            [str(c).upper() for c in raw_followed[:12] if c]
+            if isinstance(raw_followed, list)
+            else []
+        )
+        raw_avatar = stored.get("avatar")
+        if isinstance(raw_avatar, dict) and raw_avatar.get("type"):
+            base_profile["avatar"] = raw_avatar
+
+    # Immutable email enforcement
+    base_profile["email"] = norm_email
+    return base_profile
+
+
+def upsert_user_profile(
+    email: str,
+    profile_payload: Dict[str, Any],
+    fallback_picture: str = "",
+) -> Dict[str, Any]:
+    """
+    Persist user profile permanently in Cloud Firestore (no TTL expiration!) + local mirror.
+    `email` is cryptographically pinned from the verified token and cannot be altered.
+    """
+    norm_email = str(email or "local-dev@localhost").strip().lower()
+    doc_id = _profile_doc_id(norm_email)
+    now_utc = datetime.now(timezone.utc)
+
+    record: Dict[str, Any] = {
+        "email": norm_email,
+        "full_name": str(profile_payload.get("full_name") or "").strip()[:60],
+        "username": str(profile_payload.get("username") or _default_username_from_email(norm_email)).strip()[:32],
+        "date_of_birth": str(profile_payload.get("date_of_birth") or "").strip()[:10],
+        "country": str(profile_payload.get("country") or "").strip()[:56],
+        "favorite_driver": str(profile_payload.get("favorite_driver") or "").strip().upper()[:4],
+        "followed_drivers": list(profile_payload.get("followed_drivers") or [])[:12],
+        "avatar": profile_payload.get("avatar")
+        or ({"type": "google", "id": "google"} if fallback_picture else {"type": "initials", "id": "initials"}),
+        "updated_at_iso": now_utc.isoformat(),
+    }
+
+    with _local_quota_lock:
+        if not _local_profiles_mem:
+            _local_profiles_mem.update(_read_local_profiles_disk())
+        _local_profiles_mem[doc_id] = record
+        if ACTIVE_BACKEND != "firestore":
+            _write_local_profiles_disk(_local_profiles_mem)
+
+    if ACTIVE_BACKEND == "firestore":
+        try:
+            client = _get_firestore_client()
+            fs_doc = dict(record)
+            fs_doc["updated_at"] = now_utc
+            client.collection("user_profiles").document(doc_id).set(fs_doc, merge=True)
+        except Exception as exc:
+            logger.warning("Failed to save user profile to Firestore: %s", exc)
+
+    return {k: v for k, v in record.items() if k != "updated_at_iso"}

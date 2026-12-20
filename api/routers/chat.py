@@ -103,18 +103,38 @@ _SINGLE_EVENT_AGENTS = {
 }
 
 
-def _build_initial_state(body: ChatRequest, session_id: str) -> Dict[str, Any]:
+def _build_initial_state(
+    body: ChatRequest,
+    session_id: str,
+    user_email: str = "",
+) -> Dict[str, Any]:
     history = db.get_history(session_id, limit=3)
     history_context = [
         f"[Chat History]: User: {pair['user'][:300]} | Assistant: {pair['assistant'][:600]}"
         for pair in history
     ]
+    user_driver_prefs = ""
+    if user_email:
+        try:
+            prof = db.get_user_profile(user_email)
+            fav = (prof.get("favorite_driver") or "").strip().upper()
+            followed = [str(c).strip().upper() for c in (prof.get("followed_drivers") or []) if c]
+            if fav or followed:
+                user_driver_prefs = (
+                    f"Authenticated User F1 Driver Watchlist: "
+                    f"Favorite Driver={fav or 'None'}; "
+                    f"Followed Drivers for Stats/News={', '.join(followed) if followed else 'None'}"
+                )
+        except Exception:
+            user_driver_prefs = ""
+
     return {
         "user_query": body.question,
         "active_year": body.active_year,
         "active_event": (body.active_event or "").strip() or None,
         "active_session": (body.active_session or "").strip().upper() or None,
         "replay_lap": body.replay_lap,
+        "user_driver_prefs": user_driver_prefs or None,
         "context": history_context,
         "next_node": "Supervisor",
         "needs_clarification": False,
@@ -309,7 +329,7 @@ async def chat_endpoint(request: Request, body: ChatRequest):
         t0 = time.perf_counter()
 
         logger.info("POST /api/chat [session=%s, user=%s]: %s", session_id[:8], user["email"], body.question[:80])
-        initial_state = _build_initial_state(body, session_id)
+        initial_state = _build_initial_state(body, session_id, user["email"])
         loop = asyncio.get_running_loop()
 
         task = loop.run_in_executor(
@@ -433,7 +453,7 @@ async def chat_stream_endpoint(request: Request, body: ChatRequest):
     def run_pipeline() -> None:
         token = chat_service.step_emitter_var.set(emit)
         try:
-            initial_state = _build_initial_state(body, session_id)
+            initial_state = _build_initial_state(body, session_id, user["email"])
             result = chat_service.f1_chatbot.invoke(initial_state, {"recursion_limit": 10})
 
             if result.get("needs_clarification"):
